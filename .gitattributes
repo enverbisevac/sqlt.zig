@@ -1,0 +1,2 @@
+# Without this, Windows checkouts get CRLF, which zig fmt rejects.
+* text=auto eol=lf

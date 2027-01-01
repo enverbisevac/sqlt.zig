@@ -57,7 +57,13 @@ The output is plain text; nothing is escaped.
 
 ## Install
 
-Requires Zig 0.17.1. Add the package to `build.zig.zon`, then in `build.zig`:
+Requires Zig 0.17.1. Add the package to your project:
+
+```sh
+zig fetch --save "git+https://github.com/enverbisevac/sqlt.zig#v0.1.0"
+```
+
+Then in `build.zig`:
 
 ```zig
 const sqlt = b.dependency("sqlt_zig", .{ .target = target, .optimize = optimize });
