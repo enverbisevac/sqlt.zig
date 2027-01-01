@@ -49,3 +49,26 @@ jobs:
       - name: Tests against SQLite
         if: runner.os != 'Windows'
         run: zig build test-integration --summary all
+
+  coverage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Measure coverage
+        run: zig build coverage
+
+      - name: Show the result on the page of the run
+        run: cat zig-out/coverage/summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the report
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage
+          path: zig-out/coverage
+          retention-days: 30

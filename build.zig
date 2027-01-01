@@ -28,6 +28,25 @@ pub fn build(b: *std.Build) void {
     const integration_step = b.step("test-integration", "Run the tests against a real SQLite database");
     integration_step.dependOn(&b.addRunArtifact(integration_tests).step);
 
+    const linux = b.resolveTargetQuery(.{
+        .cpu_arch = b.graph.host.result.cpu.arch,
+        .os_tag = .linux,
+        .abi = .musl,
+    });
+    const coverage_tests = b.addTest(.{
+        .name = "unit-tests",
+        .root_module = b.createModule(.{ .root_source_file = b.path("src/root.zig"), .target = linux }),
+        // So that kcov gets the same kind of debug information on every processor.
+        .use_llvm = true,
+    });
+    const coverage = b.addSystemCommand(&.{"tools/coverage.sh"});
+    coverage.addArtifactArg(coverage_tests);
+    coverage.addArg("zig-out/coverage");
+    coverage.setCwd(b.path("."));
+    coverage.has_side_effects = true;
+    const coverage_step = b.step("coverage", "Measure which lines the unit tests run (needs Docker)");
+    coverage_step.dependOn(&coverage.step);
+
     const example = b.addExecutable(.{
         .name = "example",
         .root_module = b.createModule(.{

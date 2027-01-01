@@ -278,7 +278,12 @@ zig build test              # unit tests
 zig build test-integration  # against a real SQLite; needs libsqlite3
 zig build example
 zig build bench
+zig build coverage          # needs Docker; the report is zig-out/coverage/index.html
 ```
+
+Coverage is measured for what runs in your program: rendering, binding and the SQL syntax
+check. The template parser and the other checks run in the compiler, where no tool can see
+them.
 
 The project started as a port of the Go library
 [sqlt](https://github.com/enverbisevac/sqlt); the template syntax is no longer the same.
