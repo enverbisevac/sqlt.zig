@@ -179,7 +179,11 @@ fn endColumn(p: *Parser) Error!void {
 fn parseReferences(p: *Parser) Error!void {
     if (p.dialect == .sqlite) try p.expectName("a table name") else try p.parseTableName();
     if (p.at(.lparen)) {
-        if (p.dialect == .mysql) try parseGroup(p, parseMysqlKeyPart) else try parseGroup(p, parseColumnName);
+        switch (p.dialect) {
+            .mysql => try parseGroup(p, parseMysqlKeyPart),
+            .postgres => try parseGroup(p, parsePostgresKeyColumn),
+            else => try parseGroup(p, parseColumnName),
+        }
     }
     while (true) {
         if (has(p, "MATCH")) {
@@ -691,8 +695,10 @@ fn parsePostgresColumnConstraints(p: *Parser) Error!void {
             _ = has(p, "NO INHERIT");
         } else if (has(p, "NULL")) {
             // Nothing more.
-        } else if (hasAny(p, &.{ "PRIMARY", "UNIQUE" })) {
-            try parsePostgresKey(p, false);
+        } else if (has(p, "PRIMARY")) {
+            try parsePostgresKey(p, .primary, .column);
+        } else if (has(p, "UNIQUE")) {
+            try parsePostgresKey(p, .unique, .column);
         } else if (has(p, "DEFAULT")) {
             try p.parseOperands();
         } else if (has(p, "GENERATED")) {
@@ -718,17 +724,14 @@ fn parseConstraintAttribute(p: *Parser) Error!bool {
 }
 
 /// What follows PRIMARY or UNIQUE
-fn parsePostgresKey(p: *Parser, is_table: bool) Error!void {
-    // The word before decides, which is the last one read.
-    const end = std.mem.trimEnd(u8, p.sql[0..p.tok.start], " \t\r\n");
-    const is_primary = std.ascii.endsWithIgnoreCase(end, "PRIMARY");
-    if (is_primary) {
+fn parsePostgresKey(p: *Parser, kind: enum { primary, unique }, of: enum { column, table }) Error!void {
+    if (kind == .primary) {
         try need(p, "KEY");
     } else if (has(p, "NULLS")) {
         _ = has(p, "NOT");
         try need(p, "DISTINCT");
     }
-    if (is_table) {
+    if (of == .table) {
         if (has(p, "USING INDEX")) return parseName(p);
         try p.expect(.lparen, "(");
         try parseList(p, parseColumnName);
@@ -769,17 +772,13 @@ fn parsePostgresTableConstraint(p: *Parser) Error!bool {
         try parseCondition(p);
     } else if (has(p, "NOT NULL")) {
         try parseColumnName(p);
-    } else if (hasAny(p, &.{ "PRIMARY", "UNIQUE" })) {
-        try parsePostgresKey(p, true);
+    } else if (has(p, "PRIMARY")) {
+        try parsePostgresKey(p, .primary, .table);
+    } else if (has(p, "UNIQUE")) {
+        try parsePostgresKey(p, .unique, .table);
     } else if (has(p, "FOREIGN")) {
         try need(p, "KEY");
-        try p.expect(.lparen, "(");
-        while (true) {
-            if (sees(p, "PERIOD") and p.peek().kind != .comma and p.peek().kind != .rparen) try need(p, "PERIOD");
-            try parseColumnName(p);
-            if (!p.skip(.comma)) break;
-        }
-        try p.expect(.rparen, ", or )");
+        try parseGroup(p, parsePostgresKeyColumn);
         try need(p, "REFERENCES");
         try parseReferences(p);
     } else if (has(p, "EXCLUDE")) {
@@ -794,6 +793,12 @@ fn parsePostgresTableConstraint(p: *Parser) Error!bool {
     while (hasAny(p, &.{ "NOT VALID", "NO INHERIT" }) or try parseConstraintAttribute(p)) {}
     skipHoles(p);
     return true;
+}
+
+/// A column of a foreign key: `name` or `PERIOD name`
+fn parsePostgresKeyColumn(p: *Parser) Error!void {
+    if (sees(p, "PERIOD") and p.peek().kind != .comma and p.peek().kind != .rparen) try need(p, "PERIOD");
+    try parseColumnName(p);
 }
 
 fn parseExclusion(p: *Parser) Error!void {
@@ -841,8 +846,9 @@ fn parsePostgresIndexElement(p: *Parser) Error!void {
     if (p.tok.kind == .lparen) {
         try parseCondition(p);
     } else if (p.peek().kind == .lparen or p.peek().kind == .dot) {
+        const first = p.tok;
         try p.parsePrimary();
-        if (p.lastByte() != ')') return p.fail("parentheses around the expression");
+        if (p.lastKind(first) != .rparen) return p.fail("parentheses around the expression");
     } else try p.expectName("a column, or an expression in parentheses");
     if (has(p, "COLLATE")) try parseDottedName(p);
     // The operator class
@@ -1093,6 +1099,10 @@ fn alterPostgres(p: *Parser) Error!void {
         try parseIfExists(p);
         try p.parseTableName();
         if (try alterPostgresObject(p)) return;
+        if (has(p, "OWNER")) {
+            try need(p, "TO");
+            return parsePostgresRole(p);
+        }
         if (sees(p, "SET LOGGED") or sees(p, "SET UNLOGGED")) try need(p, "SET");
         if (!try parseSequenceOption(p)) return p.fail("a sequence option, RENAME TO, OWNER TO or SET SCHEMA");
         while (try parseSequenceOption(p)) {}
@@ -1239,11 +1249,8 @@ fn alterPostgresTable(p: *Parser) Error!void {
         try need(p, "ON");
         return parseName(p);
     }
-    if (hasAny(p, &.{ "ENABLE ROW", "DISABLE ROW", "FORCE", "NO FORCE" })) {
-        const end = std.mem.trimEnd(u8, p.sql[0..p.tok.start], " \t\r\n");
-        if (!std.ascii.endsWithIgnoreCase(end, "ROW")) try need(p, "ROW");
-        return need(p, "LEVEL SECURITY");
-    }
+    if (hasAny(p, &.{ "ENABLE ROW", "DISABLE ROW" })) return need(p, "LEVEL SECURITY");
+    if (hasAny(p, &.{ "FORCE", "NO FORCE" })) return need(p, "ROW LEVEL SECURITY");
     if (hasAny(p, &.{ "ENABLE", "DISABLE" })) {
         _ = hasAny(p, &.{ "ALWAYS", "REPLICA" });
         try needAny(p, &.{ "TRIGGER", "RULE" }, "TRIGGER, RULE or ROW LEVEL SECURITY");
@@ -1487,8 +1494,9 @@ fn createSqlite(p: *Parser) Error!void {
 /// A parenthesised group of any tokens.
 fn skipGroup(p: *Parser) Error!void {
     const end = p.afterGroup(p.find(.lparen, .none).?);
+    const open = p.tok;
     while (p.tok.start < end.start) p.advance();
-    if (p.lastByte() != ')') return p.fail("a closing parenthesis");
+    if (p.lastKind(open) != .rparen) return p.fail("a closing parenthesis");
 }
 
 fn createSqliteTable(p: *Parser) Error!void {
@@ -1752,7 +1760,12 @@ fn parseMysqlSet(p: *Parser) Error!void {
         // A hole may hold the whole assignment.
         if (!is_hole or p.tok.kind == .operator) {
             if (!p.skipOperator("=") and !p.skipOperator(":=")) return p.fail("=");
-            if (!hasAny(p, &.{ "ON", "ALL", "BINARY", "DEFAULT" })) try p.parseExpr();
+            // These words are values on their own only: BINARY 'x' is an expression.
+            const is_last = switch (p.peek().kind) {
+                .comma, .semicolon, .end, .hole => true,
+                else => false,
+            };
+            if (!is_last or !hasAny(p, &.{ "ON", "ALL", "BINARY", "DEFAULT", "ROW", "SYSTEM" })) try p.parseExpr();
         }
         if (!p.skip(.comma)) return skipHoles(p);
     }
@@ -2239,6 +2252,8 @@ fn parseMysqlSubpartition(p: *Parser) Error!void {
 }
 
 fn parseBound(p: *Parser) Error!void {
+    try p.enter();
+    defer p.depth -= 1;
     if (has(p, "MAXVALUE")) return;
     if (p.tok.kind == .lparen) return parseGroup(p, parseBound);
     try p.parseExpr();
@@ -2468,7 +2483,12 @@ fn parseClickHouseOne(p: *Parser) Error!void {
         skipHoles(p);
         _ = has(p, "TEMPORARY");
         if (hasAny(p, &.{ "TABLE", "VIEW", "DATABASE", "DICTIONARY", "FUNCTION" })) {
-            while (has(p, "IF EMPTY") or (sees(p, "IF") and p.peek().kind == .word)) try parseIfExists(p);
+            while (true) {
+                if (has(p, "IF EMPTY")) continue;
+                const before = p.tok.start;
+                try parseIfExists(p);
+                if (p.tok.start == before) break;
+            }
             try parseList(p, parseAnyTable);
             try parseCluster(p);
             while (hasAny(p, &.{ "SYNC", "NO DELAY", "PERMANENTLY" })) {}
@@ -2737,6 +2757,10 @@ fn parseClickHouseKey(p: *Parser) Error!void {
 /// An expiry time and what happens then
 fn parseTtl(p: *Parser) Error!void {
     try p.parseExpr();
+    try parseTtlAction(p);
+}
+
+fn parseTtlAction(p: *Parser) Error!void {
     while (!atItemEnd(p) and !atClickHouseClause(p) and !seesAny(p, &.{ "AS", "POPULATE", "EMPTY" })) try p.parseBalanced();
 }
 
@@ -2752,6 +2776,8 @@ fn alterClickHouse(p: *Parser) Error!void {
 
 /// One of the changes of ALTER TABLE, perhaps in parentheses.
 fn alterClickHouseTable(p: *Parser) Error!void {
+    try p.enter();
+    defer p.depth -= 1;
     if (p.tok.kind == .hole and atItemEnd(p)) return skipHoles(p);
     if (p.skip(.lparen)) {
         try alterClickHouseTable(p);
@@ -2842,7 +2868,19 @@ fn alterClickHouseTable(p: *Parser) Error!void {
     if (has(p, "MODIFY SAMPLE BY")) return p.parseExpr();
     if (has(p, "MODIFY COMMENT")) return parseString(p);
     if (has(p, "MODIFY QUERY")) return p.parseQuery();
-    if (has(p, "MODIFY TTL")) return parseTtl(p);
+    if (has(p, "MODIFY TTL")) {
+        while (true) {
+            try p.parseExpr();
+            // Otherwise a misspelled change would pass for another time.
+            if (p.tok.kind != .hole and !atItemEnd(p) and !seesAny(p, &.{
+                "DELETE", "TO", "RECOMPRESS", "WHERE", "GROUP BY", "SET", "SETTINGS", "FORMAT", "INTO OUTFILE",
+            })) return p.fail("DELETE, TO DISK or another action, or a change such as DROP COLUMN");
+            try parseTtlAction(p);
+            // The comma may also be before another change.
+            if (p.tok.kind != .comma or startsClickHouseChange(p, p.peek())) return;
+            p.advance();
+        }
+    }
     if (hasAny(p, &.{ "REMOVE TTL", "REMOVE SAMPLE BY" })) return;
     if (has(p, "DELETE")) {
         if (has(p, "IN PARTITION")) try p.parsePartition();
@@ -2861,6 +2899,22 @@ fn alterClickHouseTable(p: *Parser) Error!void {
         "MODIFY",
     }, "ADD, DROP, MODIFY, RENAME or another change");
     while (!atItemEnd(p)) try p.parseBalanced();
+}
+
+/// Whether a change such as DROP COLUMN starts at `first`, perhaps in parentheses.
+fn startsClickHouseChange(p: *const Parser, first: Token) bool {
+    var tok = first;
+    while (tok.kind == .lparen) tok = p.after(tok);
+    if (tok.kind != .word) return false;
+    switch (p.after(tok).kind) {
+        .word, .quoted, .hole => {},
+        else => return false,
+    }
+    for ([_][]const u8{
+        "ADD",    "DROP",   "MODIFY",  "ALTER",  "RENAME",   "COMMENT", "CLEAR", "MATERIALIZE", "RESET",  "REMOVE",  "DELETE", "UPDATE",
+        "DETACH", "ATTACH", "REPLACE", "FREEZE", "UNFREEZE", "FETCH",   "MOVE",  "APPLY",       "FORGET", "REWRITE",
+    }) |word| if (equal(p.sql[tok.start..tok.end], word)) return true;
+    return false;
 }
 
 /// FIRST or AFTER name
@@ -2978,6 +3032,10 @@ test "definitions of Postgres" {
         "ALTER TABLE t ATTACH PARTITION p FOR VALUES IN (1, 2); ALTER TABLE t DETACH PARTITION p CONCURRENTLY",
         "ALTER TYPE mood ADD VALUE IF NOT EXISTS 'x' BEFORE 'ok'; ALTER TYPE mood RENAME VALUE 'a' TO 'b'; ALTER INDEX i RENAME TO j",
         "DROP INDEX CONCURRENTLY IF EXISTS a, s.b CASCADE; DROP FUNCTION f(int, text), g; DROP TRIGGER g ON t",
+        "CREATE TABLE t (id int PRIMARY /* c */ KEY, a int UNIQUE -- c\n NULLS DISTINCT, PRIMARY /* c */ KEY (id), UNIQUE /* primary */ (a))",
+        "ALTER TABLE t ENABLE ROW /* c */ LEVEL SECURITY, FORCE /* c */ ROW LEVEL SECURITY; CREATE INDEX i ON t (lower(a) /* c */, s.f(b) /* c */ DESC)",
+        "ALTER SEQUENCE s OWNER TO CURRENT_USER; ALTER SEQUENCE s OWNED BY NONE",
+        "CREATE TABLE t (a int, p daterange, FOREIGN KEY (a, PERIOD p) REFERENCES u (a, PERIOD p), FOREIGN KEY (period) REFERENCES u (period))",
         "TRUNCATE a, b RESTART IDENTITY CASCADE; COMMENT ON COLUMN t.a IS 'x'; REFRESH MATERIALIZED VIEW CONCURRENTLY v",
         "BEGIN ISOLATION LEVEL SERIALIZABLE, READ ONLY; SET LOCAL statement_timeout = '5s'; SET TIME ZONE 'UTC'; COMMIT AND NO CHAIN",
     });
@@ -2990,6 +3048,9 @@ test "definitions of Postgres" {
         "CREATE TABLE t (EXCLUDE (a ^=))",
         "CREATE TABLE p PARTITION OF t FOR VALUES ^TO (1)",
         "CREATE INDEX i ON t (a ^+ 1)",
+        "CREATE INDEX i ON t (s.a /* () */^)",
+        "ALTER TABLE t FORCE ^LEVEL SECURITY",
+        "ALTER SEQUENCE s OWNER ^bob",
         "CREATE INDEX i ON t (a NULLS ^LST)",
         "CREATE TYPE mood AS ENUM (^a)",
         "CREATE TRIGGER g BEFORE INSERT ON t FOR EACH ROW ^SET a = 1",
@@ -3026,6 +3087,7 @@ test "definitions of MySQL" {
         "ALTER TABLE t CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_bin, ENGINE = InnoDB, ALTER a SET DEFAULT 5, RENAME INDEX i TO j, ORDER BY a",
         "ALTER TABLE t REORGANIZE PARTITION p INTO (PARTITION q VALUES LESS THAN (5)); ALTER TABLE t REMOVE PARTITIONING",
         "DROP INDEX i ON t; RENAME TABLE a TO b, c TO d; TRUNCATE t; START TRANSACTION READ ONLY",
+        "SET binlog_format = ROW, time_zone = SYSTEM; SET x = ON, @a = BINARY 'x', y = DEFAULT",
     });
     try expectInvalid(&.{.mysql}, &.{
         "CREATE TABLE t (a ^STRING)",
@@ -3049,6 +3111,7 @@ test "definitions of SQLite" {
         "CREATE TABLE t (a, b TEXT NOT NULL ON CONFLICT IGNORE, c INTEGER PRIMARY KEY DESC AUTOINCREMENT, d AS (a || b) STORED, e REFERENCES u) STRICT, WITHOUT ROWID",
         "CREATE TABLE t (a INT DEFAULT -1, b DEFAULT CURRENT_TIMESTAMP, c DEFAULT (1 + 2), d unsigned big int COLLATE NOCASE, CHECK (a) UNIQUE (b) ON CONFLICT REPLACE)",
         "CREATE VIRTUAL TABLE t USING fts5(a, b UNINDEXED, tokenize = 'porter ascii')",
+        "CREATE VIRTUAL TABLE t USING fts5(a) -- c",
         "CREATE INDEX i ON t (lower(a) COLLATE NOCASE DESC) WHERE b IS NOT NULL",
         "CREATE TEMP TRIGGER g AFTER UPDATE OF a ON t FOR EACH ROW WHEN new.a > 1 BEGIN UPDATE u SET b = new.a; SELECT RAISE(ABORT, 'x'); END; SELECT 1",
         "ALTER TABLE t ADD a; ALTER TABLE t ALTER COLUMN a SET NOT NULL; ALTER TABLE t ADD CONSTRAINT c CHECK (a > 0)",
@@ -3080,6 +3143,9 @@ test "definitions of ClickHouse" {
         "CREATE FUNCTION f AS (x, y) -> x + y; CREATE DATABASE d ENGINE = Atomic",
         "ALTER TABLE t ON CLUSTER c ADD COLUMN IF NOT EXISTS a String DEFAULT '' AFTER b, MODIFY COLUMN a Int8, DROP INDEX i, MODIFY TTL b + INTERVAL 1 DAY",
         "ALTER TABLE t UPDATE a = 1, b = 'x' IN PARTITION '2024' WHERE c = 2; ALTER TABLE t DELETE WHERE a = 1; ALTER TABLE t DROP PARTITION ID '1'",
+        "ALTER TABLE t MODIFY TTL a + INTERVAL 1 DAY DELETE, b + INTERVAL 2 DAY TO DISK 'x', MODIFY COLUMN c Int8",
+        "ALTER TABLE t MODIFY TTL a, (b + INTERVAL 2 DAY), (DROP COLUMN c); ALTER TABLE t MODIFY TTL a, UPDATE `b` = 1 WHERE c",
+        "DROP TABLE IF EMPTY t; DROP TABLE IF EXISTS IF EMPTY t; DROP TABLE IF EMPTY IF EXISTS t",
         "DROP TABLE IF EXISTS t ON CLUSTER c SYNC; RENAME TABLE a TO b, c TO d; SYSTEM RELOAD DICTIONARY d",
     });
     try expectInvalid(&.{.clickhouse}, &.{
@@ -3089,6 +3155,10 @@ test "definitions of ClickHouse" {
         "CREATE MATERIALIZED VIEW v TO t ^SELECT 1",
         "ALTER TABLE t DELETE ^a = 1",
         "ALTER TABLE t UPDATE a = 1^",
+        "ALTER TABLE t MODIFY TTL a, UPDATE `b` = 1^",
+        "ALTER TABLE t MODIFY TTL a, UPDATE \x01 = 1^",
+        "ALTER TABLE t MODIFY TTL a, DORP ^COLUMN c",
+        "DROP TABLE \x01 ^IF",
     });
 }
 

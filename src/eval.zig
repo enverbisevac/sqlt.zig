@@ -253,8 +253,9 @@ fn literalAs(comptime T: type, comptime literal: Expr) T {
     const Base = types.NonOptional(T);
     return switch (literal.kind) {
         .null => null,
-        .int => |v| @as(Base, v),
-        .float => |v| @as(Base, v),
+        .int => |v| if (@typeInfo(Base) == .float) @as(Base, @floatFromInt(v)) else @as(Base, v),
+        // Rounded, as 0.1 is in Zig.
+        .float => |v| @as(Base, @floatCast(v)),
         .tag => |name| if (@typeInfo(Base) == .@"union") @unionInit(Base, name, {}) else @as(Base, @field(Base, name)),
         .empty_list => @as(Base, &.{}),
         else => comptime unreachable,

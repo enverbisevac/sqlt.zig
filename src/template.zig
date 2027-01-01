@@ -125,7 +125,13 @@ pub fn Template(comptime T: type, comptime sql: []const u8, comptime options: Op
                 .sql = if (size.sql > 0) try .initCapacity(arena, size.sql) else .init(arena),
                 .args = try .initCapacity(arena, size.args),
             };
-            const env: eval.Env(scope, @TypeOf(.{})) = .{ .arena = &out.arena, .data = data, .locals = .{} };
+            // `data` ends with this call, but the arguments may point into it.
+            const kept = if (plan.borrows) blk: {
+                const copy = try arena.create(T);
+                copy.* = data.*;
+                break :blk copy;
+            } else data;
+            const env: eval.Env(scope, @TypeOf(.{})) = .{ .arena = &out.arena, .data = kept, .locals = .{} };
             _ = try out.nodes(plan.tree.root, scope, env);
             return .{ .sql = plan.static_sql orelse out.sql.written(), .args = out.args.items };
         }
@@ -145,6 +151,8 @@ const Plan = struct {
     expansions: []const []const u8,
     /// The final SQL, when it is the same for all data.
     static_sql: ?[]const u8,
+    /// Whether an argument may point into the data struct itself.
+    borrows: bool,
 };
 
 const Compiled = union(enum) { ok: Plan, err: []const u8 };
@@ -193,6 +201,7 @@ fn compile(comptime T: type, comptime sql: []const u8, comptime options: Options
             .param_count = param_count,
             .expansions = expansions,
             .static_sql = null,
+            .borrows = checker.borrows,
         };
         plan.static_sql = staticSql(plan, rootScope(T, options), options.dialect);
         return .{ .ok = plan };

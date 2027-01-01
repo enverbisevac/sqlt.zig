@@ -360,6 +360,15 @@ pub const Parser = struct {
         return tok;
     }
 
+    /// The name of a variable, if one starts at `from`. Anything else is not
+    /// scanned, since that could be another variable, and so on.
+    fn scanName(p: *const Parser, from: usize) ?Token {
+        return switch (p.byteAt(from)) {
+            '\'', '"', '`', '[', '$', '_', hole, '0'...'9', 'a'...'z', 'A'...'Z', 0x80...0xff => p.scan(from),
+            else => null,
+        };
+    }
+
     fn byteAt(p: *const Parser, i: usize) u8 {
         return if (i < p.sql.len) p.sql[i] else 0;
     }
@@ -384,7 +393,8 @@ pub const Parser = struct {
         const sign = p.byteAt(tok.end);
         const is_hex = text.len > 1 and text[1] | 0x20 == 'x';
         if (last == 'e' and !is_hex and (sign == '-' or sign == '+') and std.ascii.isDigit(p.byteAt(tok.end + 1))) {
-            tok.end = p.scan(tok.end + 1).end;
+            tok.end += 1;
+            while (tokenizer.isIdentChar(p.byteAt(tok.end)) or p.byteAt(tok.end) == '.') tok.end += 1;
             return;
         }
         if (p.is(&.{ .mysql, .clickhouse }) and !is_hex) if (digitNameEnd(text)) |len| {
@@ -432,13 +442,15 @@ pub const Parser = struct {
             if (sql[start] == '@') {
                 tok.end = start + 1;
                 if (p.byteAt(tok.end) == '@') tok.end += 1;
-                const name = p.scan(tok.end);
+                const name = p.scanName(tok.end) orelse Token{};
                 const named = name.start == tok.end and (name.kind == .word or name.kind == .string or name.kind == .quoted);
                 // In MySQL a lone @ is a variable without a name.
                 tok.kind = if (named or p.dialect == .mysql) .param else .unknown;
                 if (named) tok.end = name.end;
                 // @@global.max_connections
-                if (named and tok.end - start > name.end - name.start + 1 and p.byteAt(tok.end) == '.') tok.end = p.scan(tok.end + 1).end;
+                if (named and tok.end - start > name.end - name.start + 1 and p.byteAt(tok.end) == '.') {
+                    if (p.scanName(tok.end + 1)) |part| tok.end = part.end;
+                }
                 return;
             }
             for ([_][]const u8{ "->>", "<=>", "->", "<=", ">=", "<>", "!=", "==", "||", "&&", "<<", ">>", "=>" }) |op| {
@@ -553,7 +565,7 @@ pub const Parser = struct {
         if (!p.skipWord(keyword)) return p.fail(@tagName(keyword));
     }
 
-    fn enter(p: *Parser) Error!void {
+    pub fn enter(p: *Parser) Error!void {
         p.depth += 1;
         if (p.depth > max_depth) return p.fail("less nesting");
     }
@@ -1210,6 +1222,11 @@ pub const Parser = struct {
 
     /// What can follow the first SELECT of a query.
     fn parseQueryTail(p: *Parser) Error!void {
+        while (try p.parseOneTail()) {}
+    }
+
+    /// Returns whether another part of a ClickHouse UNION follows.
+    fn parseOneTail(p: *Parser) Error!bool {
         while (true) {
             const is_set_operation = p.skipWord(.UNION) or p.skipWord(.INTERSECT) or p.skipWord(.EXCEPT) or
                 (p.dialect == .clickhouse and p.skipWord(.MINUS));
@@ -1218,7 +1235,7 @@ pub const Parser = struct {
             if (p.dialect == .clickhouse and p.atWord(.WITH)) try p.parseWith();
             if (p.dialect == .sqlite and p.atWord(.VALUES)) {
                 try p.parseQueryTerm();
-                if (p.atWord(.ORDER) or p.atWord(.LIMIT)) return;
+                if (p.atWord(.ORDER) or p.atWord(.LIMIT)) return false;
                 continue;
             }
             try p.parseQueryTerm();
@@ -1239,8 +1256,9 @@ pub const Parser = struct {
                 try p.parseLocking();
                 if (p.skipWord(.INTO)) try p.parseInto();
             },
-            .clickhouse => try p.parseClickHouseTail(),
+            .clickhouse => return p.parseClickHouseTail(),
         }
+        return false;
     }
 
     /// The LIMIT of MySQL, which is not an expression.
@@ -1300,7 +1318,7 @@ pub const Parser = struct {
         }
     }
 
-    fn parseClickHouseTail(p: *Parser) Error!void {
+    fn parseClickHouseTail(p: *Parser) Error!bool {
         while (p.skipWord(.LIMIT)) {
             try p.parseExpr();
             if (p.skip(.comma) or p.skipWord(.OFFSET)) try p.parseExpr();
@@ -1317,7 +1335,7 @@ pub const Parser = struct {
         }
         if (p.skipWord(.SETTINGS)) try p.parseSettings();
         // The rest of UNION ALL, whose parts may have a tail of their own.
-        if (p.atWord(.UNION) or p.atWord(.INTERSECT) or p.atWord(.EXCEPT)) return p.parseQueryTail();
+        if (p.atWord(.UNION) or p.atWord(.INTERSECT) or p.atWord(.EXCEPT)) return true;
         if (p.skipWord(.INTO)) {
             while (p.tok.kind != .end and p.tok.kind != .semicolon and p.tok.keyword != .FORMAT) p.advance();
         }
@@ -1326,6 +1344,7 @@ pub const Parser = struct {
             p.advance();
         }
         if (p.skipWord(.SETTINGS)) try p.parseSettings();
+        return false;
     }
 
     pub fn parseSettings(p: *Parser) Error!void {
@@ -1415,13 +1434,16 @@ pub const Parser = struct {
 
     fn parseSelectItems(p: *Parser) Error!void {
         while (true) {
-            if (p.skipOperator("*")) {
+            const is_star = p.skipOperator("*");
+            if (is_star) {
                 if (p.dialect == .clickhouse) try p.parseColumnModifiers();
             } else {
                 try p.parseExpr();
                 if (p.dialect == .clickhouse) try p.parseColumnModifiers();
             }
-            if (p.skipWord(.AS)) {
+            if (is_star and p.dialect != .clickhouse and p.tok.kind != .hole) {
+                // All columns together have no alias, but a hole may hold more columns.
+            } else if (p.skipWord(.AS)) {
                 try p.expectLabel();
             } else if (p.atAlias() or (p.dialect == .postgres and p.atBareLabel())) p.advance();
             if (!p.skip(.comma)) return;
@@ -1527,6 +1549,8 @@ pub const Parser = struct {
     }
 
     fn parseJoin(p: *Parser) Error!bool {
+        try p.enter();
+        defer p.depth -= 1;
         if (p.dialect == .clickhouse) {
             if (p.skipWords(.ARRAY, .JOIN) or (p.atWord(.LEFT) and p.peek().keyword == .ARRAY)) {
                 if (p.skipWord(.LEFT)) {
@@ -1587,6 +1611,8 @@ pub const Parser = struct {
     }
 
     fn parseTable(p: *Parser) Error!void {
+        try p.enter();
+        defer p.depth -= 1;
         const lateral = p.dialect != .sqlite and p.skipWord(.LATERAL);
         // MySQL does not name a join in parentheses.
         var takes_alias = true;
@@ -2015,7 +2041,7 @@ pub const Parser = struct {
         // In Postgres, f(x)[1] and f(x).a need parentheses: (f(x))[1].
         var takes_fields = p.dialect != .postgres or switch (first.kind) {
             .lparen, .param, .hole => true,
-            .word, .quoted => first.keyword != .ARRAY and first.keyword != .CASE and p.lastByte() != ')',
+            .word, .quoted => first.keyword != .ARRAY and first.keyword != .CASE and p.lastKind(first) != .rparen,
             else => false,
         };
         while (true) switch (p.tok.kind) {
@@ -2068,11 +2094,12 @@ pub const Parser = struct {
         };
     }
 
-    /// The last byte before the current token, other than space.
-    pub fn lastByte(p: *const Parser) u8 {
-        var i = p.tok.start;
-        while (i > 0 and tokenizer.isSpace(p.sql[i - 1])) i -= 1;
-        return if (i > 0) p.sql[i - 1] else 0;
+    /// The kind of the token before the current one, which `first` is not after.
+    pub fn lastKind(p: *const Parser, first: Token) Token.Kind {
+        var last = first;
+        var tok = p.after(first);
+        while (tok.start < p.tok.start) : (tok = p.after(tok)) last = tok;
+        return last.kind;
     }
 
     /// ClickHouse, after a dot: json.^a and json.a.:Int64
@@ -2241,10 +2268,11 @@ pub const Parser = struct {
         if (p.dialect == .postgres) switch (keyword) {
             // double precision '1', timestamp with time zone 'x', numeric(3) 'x'
             .TIMESTAMP, .TIME => {
-                if (p.tok.kind == .lparen) try p.parseBalanced();
+                const has_precision = p.tok.kind == .lparen;
+                if (has_precision) try p.parseBalanced();
                 if (p.tok.keyword != .WITH and p.tok.keyword != .WITHOUT) {
-                    if (p.tok.kind == .string) p.advance();
-                    return if (p.lastByte() == ')') p.fail("a string") else p.parseReference(.none);
+                    if (p.tok.kind == .string) p.advance() else if (has_precision) return p.fail("a string");
+                    return p.parseReference(.none);
                 }
                 p.advance();
                 try p.expectWord(.TIME);
@@ -2376,10 +2404,18 @@ pub const Parser = struct {
                 try p.expectLabel();
             }
         }
+        const has_zone = p.dialect == .mysql and p.skipWords(.AT, .TIME);
+        if (has_zone) {
+            try p.expectWord(.ZONE);
+            _ = p.skipWord(.INTERVAL);
+            if (p.tok.kind != .string and p.tok.kind != .quoted and p.tok.kind != .hole) return p.fail("a time zone");
+            p.advance();
+        }
         if (p.dialect == .clickhouse and p.skip(.comma)) {
             try p.parseAliased();
         } else {
             try p.expectWord(.AS);
+            if (has_zone and p.tok.keyword != .DATETIME and p.tok.kind != .hole) return p.fail("DATETIME, the only type after a time zone");
             try p.parseType();
         }
         try p.expect(.rparen, ")");
@@ -2400,6 +2436,8 @@ pub const Parser = struct {
     }
 
     fn parseArray(p: *Parser) Error!void {
+        try p.enter();
+        defer p.depth -= 1;
         try p.expect(.lbracket, "[");
         if (p.skip(.rbracket)) return;
         while (true) {
@@ -2715,7 +2753,9 @@ test "what dialects have of their own" {
         "SELECT GROUP_CONCAT(DISTINCT a ORDER BY b SEPARATOR ', '), MATCH (a) AGAINST ('x' IN BOOLEAN MODE) FROM t # note",
         "DELETE a, b FROM a JOIN b ON a.id = b.id",
         "UPDATE a JOIN b ON a.id = b.id SET a.x = b.x",
+        "SELECT CAST(a AT TIME ZONE '+00:00' AS DATETIME(3)), CAST(a AT TIME ZONE INTERVAL 'UTC' AS DATETIME) FROM t",
         "SELECT CAST(a AS UNSIGNED), CONVERT(a USING utf8mb4), a DIV 2, a <=> b FROM t",
+        "SELECT @a, @1st, @'b c', @@global.max_connections FROM t WHERE a = @2nd AND b = 1",
     });
     try expectValid(&.{.sqlite}, &.{
         "SELECT [a b], `c`, x GLOB 'a*', a IS b, a == 1 FROM t INDEXED BY i LIMIT 1 + 1",
@@ -2760,6 +2800,23 @@ test "errors are reported where they are" {
     });
 }
 
+test "comments between tokens change nothing" {
+    for ([_][]const u8{
+        "SELECT a /* (b) */ [1], (f(a) /* c */)[1], timestamp(3) /* c */ '2020-01-01' FROM t",
+        "SELECT timestamp -- (b)\n '2020-01-01', a -- (b)\n [1] FROM t",
+    }) |sql| try testing.expectEqual(null, check(sql, .postgres));
+    try testing.expect(check("SELECT f(a) /* c */ [1] FROM t", .postgres) != null);
+    try testing.expect(check("SELECT timestamp(3) /* c */ FROM t", .postgres) != null);
+}
+
+test "a star has no alias" {
+    try expectInvalid(&.{ .postgres, .mysql, .sqlite }, &.{
+        .{ "SELECT * ^a FROM t", "the end of the statement" },
+        .{ "SELECT * ^AS a FROM t", "the end of the statement" },
+    });
+    try expectValid(every, &.{ "SELECT * \x01 FROM t", "SELECT * \x01 AS a FROM t", "SELECT *, a b FROM t" });
+}
+
 test "what other dialects have" {
     try expectInvalid(&.{ .postgres, .mysql }, &.{
         .{ "SELECT * FROM t WHERE a IN (1, ^)", "a value" },
@@ -2778,6 +2835,7 @@ test "what other dialects have" {
         .{ "SELECT * FROM a ^FULL OUTER JOIN b ON a.id = b.id", "LEFT or RIGHT, as MySQL has no FULL JOIN" },
         .{ "SELECT 1 AS ^rank", "a name" },
         .{ "SELECT CAST(a AS ^TEXT)", "a type that MySQL can cast to, such as CHAR, SIGNED, DECIMAL or DATETIME" },
+        .{ "SELECT CAST(a AT TIME ZONE 'UTC' AS ^CHAR)", "DATETIME, the only type after a time zone" },
         .{ "INSERT INTO t ^DEFAULT VALUES", "VALUES or SELECT" },
     });
     try expectInvalid(&.{.clickhouse}, &.{
@@ -2819,6 +2877,29 @@ test "checking works at compile time" {
 test "deep nesting ends in an error, not a crash" {
     const sql = "SELECT ".* ++ @as([10_000]u8, @splat('('));
     for (every) |dialect| try testing.expectEqualStrings("less nesting", check(&sql, dialect).?.expected);
+
+    // What is not nested in parentheses can be read by recursion too.
+    const Case = struct { Dialect, []const u8, []const u8, ?[]const u8 };
+    for ([_]Case{
+        .{ .postgres, "SELECT ARRAY", "[", "less nesting" },
+        .{ .postgres, "SELECT * FROM ", "(", "less nesting" },
+        .{ .mysql, "SELECT * FROM a", " JOIN a", "less nesting" },
+        .{ .mysql, "CREATE TABLE t (a INT) PARTITION BY RANGE COLUMNS (a) (PARTITION p VALUES LESS THAN ", "(", "less nesting" },
+        .{ .clickhouse, "ALTER TABLE t ", "(", "less nesting" },
+        .{ .clickhouse, "SELECT 1", " LIMIT 1 UNION ALL SELECT 1", null },
+        .{ .postgres, "SELECT ", "1e-", "a value" },
+        .{ .sqlite, "SELECT ", "@ ", "a value" },
+        .{ .mysql, "SELECT ", "@", "the end of the statement" },
+    }) |case| {
+        const dialect, const start, const part, const expected = case;
+        const long = try testing.allocator.alloc(u8, start.len + 20_000 * part.len);
+        defer testing.allocator.free(long);
+        @memcpy(long[0..start.len], start);
+        for (0..20_000) |i| @memcpy(long[start.len + i * part.len ..][0..part.len], part);
+        errdefer std.debug.print("case: {t} {s}{s}...\n", .{ dialect, start, part });
+        const failure = check(long, dialect);
+        if (expected) |e| try testing.expectEqualStrings(e, failure.?.expected) else try testing.expectEqual(null, failure);
+    }
 }
 
 test "arbitrary bytes do not crash" {

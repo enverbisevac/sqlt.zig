@@ -23,6 +23,9 @@ pub const Checker = struct {
     failure: parser.Failure = .{ .pos = 0, .message = "" },
     /// The template functions being expanded.
     includes: []const []const u8 = &.{},
+    /// Whether a value may point into the data struct itself: what a Zig function
+    /// returns, and a slice of an array.
+    borrows: bool = false,
 
     fn fail(c: *Checker, pos: usize, comptime fmt: []const u8, args: anytype) Error {
         c.failure = .{ .pos = pos, .message = comptimePrint(fmt, args) };
@@ -581,14 +584,21 @@ pub const Checker = struct {
         switch (e.kind) {
             .null => if (types.isOptional(To)) return,
             .int => |v| switch (info) {
-                .float => return,
+                .float => {
+                    if (std.math.isFinite(@as(Base, @floatFromInt(v)))) return;
+                    return c.fail(expr.pos, "{d} does not fit in {s}", .{ v, @typeName(Base) });
+                },
                 .int => {
                     if (std.math.cast(Base, v) != null) return;
                     return c.fail(expr.pos, "{d} does not fit in {s}", .{ v, @typeName(Base) });
                 },
                 else => {},
             },
-            .float => if (info == .float) return,
+            .float => |v| if (info == .float) {
+                // Digits may be lost, but a number never becomes infinity.
+                if (std.math.isFinite(@as(Base, @floatCast(v)))) return;
+                return c.fail(expr.pos, "{e} does not fit in {s}", .{ v, @typeName(Base) });
+            },
             .tag => |name| switch (info) {
                 .@"enum" => return if (!@hasField(Base, name)) c.fail(expr.pos, "{s} has no .{s}", .{ @typeName(Base), name }),
                 .@"union" => |u| {
@@ -600,7 +610,10 @@ pub const Checker = struct {
                 info.pointer.sentinel() == null) return,
             else => {
                 const From = try c.typeOf(scope, expr);
-                if (types.isAssignable(From, To)) return;
+                if (types.isAssignable(From, To)) {
+                    if (@typeInfo(From) == .array) c.borrows = true;
+                    return;
+                }
                 if (types.isOptional(From) and types.isAssignable(types.Logical(types.NonOptional(From)), To)) {
                     return c.fail(expr.pos, "expected {s}, found {s}, which may be null; " ++ unwrap_hint, .{ @typeName(To), @typeName(From) });
                 }
@@ -675,6 +688,7 @@ pub const Checker = struct {
         };
         const Return = info.return_type orelse
             @TypeOf(@call(.auto, @field(Container, name), @as(ArgsTuple(result), undefined)));
+        c.borrows = true;
         var typed = result;
         typed.Return = Return;
         return typed;

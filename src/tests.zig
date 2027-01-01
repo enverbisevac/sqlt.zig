@@ -134,6 +134,9 @@ test "expressions" {
         .{ "-7 % 2", "-1" },
         .{ "-a", "-2" },
         .{ "f * 2", "3" },
+        .{ "f + 0.1", "1.6" },
+        .{ "f > 0.1 and 0.1 < f", "true" },
+        .{ "f < 16777217", "true" },
         .{ "'a'", "97" },
         .{ "0x10", "16" },
         .{ "a == 2 and !(b < 3) or s.len == 0", "true" },
@@ -397,6 +400,49 @@ test "blobs and mixed values" {
     try expectQuery(tmpl, .{ .meta = .{ .bytes = "{}" }, .any = &.{ .null, .{ .text = "x" } } }, "SELECT 1 FROM t WHERE b = $1 AND c IN ($2, $3)", &.{ .{ .blob = "{}" }, .null, .{ .text = "x" } });
 }
 
+test "arguments may point into the data itself" {
+    const Uuid = struct {
+        bytes: [4]u8,
+        pub fn toSqlValue(self: *const @This(), _: std.mem.Allocator) std.mem.Allocator.Error!Value {
+            return .{ .blob = &self.bytes };
+        }
+    };
+    const S = struct {
+        id: Uuid,
+        buf: [8]u8,
+        len: usize,
+        pub fn name(self: *const @This()) []const u8 {
+            return self.buf[0..self.len];
+        }
+    };
+    const tmpl = sqlt.parse(S, "{% const n = name() %}SELECT 1 FROM t WHERE id = :id AND name = :n", .{});
+    const query = try tmpl.process(testing.allocator, .{ .id = .{ .bytes = "abcd".* }, .buf = "efghijkl".*, .len = 3 });
+    defer query.deinit();
+    // Overwrites what was on the stack.
+    var noise: [4096]u8 = undefined;
+    @memset(&noise, 7);
+    std.mem.doNotOptimizeAway(&noise);
+    try testing.expectEqualStrings("abcd", query.args[0].blob);
+    try testing.expectEqualStrings("efg", query.args[1].text);
+}
+
+test "text may be a slice of an array in the data" {
+    const S = struct { buf: [4]u8, name: ?[]const u8 = null, on: bool = true };
+    inline for (.{
+        "{% const s: []const u8 = buf %}SELECT 1 FROM t WHERE a = :s",
+        "{% const s = name orelse buf %}SELECT 1 FROM t WHERE a = :s",
+        "{% const s = if (on) buf else \"x\" %}SELECT 1 FROM t WHERE a = :s",
+    }) |sql| {
+        const query = try sqlt.parse(S, sql, .{}).process(testing.allocator, .{ .buf = "abcd".* });
+        defer query.deinit();
+        // Overwrites what was on the stack.
+        var noise: [4096]u8 = undefined;
+        @memset(&noise, 7);
+        std.mem.doNotOptimizeAway(&noise);
+        try testing.expectEqualStrings("abcd", query.args[0].text);
+    }
+}
+
 test "params inside literals, comments and casts are left alone" {
     const cases = .{
         .{ .sqlite, "SELECT 1 -- ignored=:id\nFROM users WHERE id = :id", "SELECT 1 -- ignored=:id\nFROM users WHERE id = $1" },
@@ -487,6 +533,7 @@ test "misuse is rejected with a useful message" {
         sub: struct { x: i64 },
         filter: Filter,
         n: u8 = 0,
+        half: f16 = 0,
         flag: bool,
 
         pub const Kind = Color;
@@ -531,6 +578,8 @@ test "misuse is rejected with a useful message" {
         .{ "{{ id == null }}", "only an optional" },
         .{ "{{ n == 300 }}", "300 does not fit in u8" },
         .{ "{{ n + 300 }}", "300 does not fit in u8" },
+        .{ "{% const x: f32 = 1e39 %}", "1e39 does not fit in f32" },
+        .{ "{{ half < 70000 }}", "70000 does not fit in f16" },
         .{ "{% const u: u64 = 1 %}{{ id + u }}", "do not mix" },
         .{ "{{ id + 1.5 }}", "expected i64" },
         .{ "{{ -n }}", "cannot negate u8" },
@@ -657,6 +706,7 @@ const Report = struct {
     rows: []const Row,
     filters: []const Condition,
     name: ?[]const u8,
+    age: ?i64,
     where: []const u8,
     active: bool,
     limit: u32,
@@ -692,6 +742,9 @@ test "templates that only render valid SQL" {
         "{% fn filter(column, list) %}{% if (list.len > 0) %} AND {{ column }} IN (:list){% end %}{% end %}SELECT a FROM t WHERE TRUE{% filter(\"x\", ids) %}{% filter(\"y\", columns) %}",
         "CREATE TABLE {{ table }} (id bigint PRIMARY KEY{% for (columns) |c| %}, {{ c }} text NOT NULL{% end %}{% if (active) %}, CHECK (id > 0){% end %})",
         "ALTER TABLE {{ table }}{% for (columns, 0..) |c, i| %}{% if (i > 0) %},{% end %} DROP COLUMN {{ c }}{% end %}{% if (columns.len == 0) %} ADD a int{% end %}",
+        "SELECT a FROM t{% if (order == .id) %}{% else %}{% switch (order) %}{% .desc, .created_at => %}{% else => %} UNION{% end %}{% end %}",
+        // An argument is not affected by the captures of the next one.
+        "{% fn f(x, y) %} {{ x }} {{ y + 1 }}{% end %}SELECT a FROM t ORDER BY a{% f(\" DESC, a +\", if (age) |n| n else 5) %}",
         "{% if (rows.len == 0) %}{% return error.NoRows %}{% end %}INSERT INTO t (a, b) VALUES{% for (rows, 0..) |r, i| %}{% if (i > 0) %},{% end %} (:r.a, :r.b){% end %}",
     }) |sql| {
         if (comptime sqlt.check(Report, sql, validating)) |message| {
@@ -703,7 +756,7 @@ test "templates that only render valid SQL" {
 
 test "templates that can render invalid SQL" {
     inline for (.{
-        .{ "SELECT * FORM t", "template:1:15: invalid SQL at \"t\", expected the end of the statement" },
+        .{ "SELECT * FORM t", "template:1:10: invalid SQL at \"FORM\", expected the end of the statement" },
         .{ "SELECT a FROM t WHERE{% if (active) %} a{% end %}", "invalid SQL at the end, expected a value; this can be rendered:\nSELECT a FROM t WHERE" },
         .{ "SELECT a FROM {{ table }}\n{% if (active) %} AND b{% end %}", "template:2:19: invalid SQL at \"AND\", expected the end of the statement; this can be rendered:\nSELECT a FROM {{ table }}\n AND b" },
         .{ "SELECT {% for (columns) |c| %}{{ c }}, {% end %} FROM t", "expected a value" },

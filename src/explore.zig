@@ -264,6 +264,8 @@ const Op = union(enum) {
     text: struct { pos: usize, text: []const u8, is_source: bool },
     print: struct { pos: usize, code: Code },
     set: struct { slot: usize, code: Code },
+    /// The arguments of a template function, for the slots from `slot` on.
+    args: struct { slot: usize, codes: []const Code },
     branch: struct { cond: Code, slot: ?usize, captures: bool, then: []const Op, otherwise: []const Op },
     loop: struct { over: []const Over, body: []const Op, otherwise: []const Op },
     @"while": struct { cond: Code, slot: ?usize, captures: bool, step: []const Op, body: []const Op, otherwise: []const Op },
@@ -373,10 +375,9 @@ const Builder = struct {
                     const inner = check.includeScope(scope, function, include);
                     // The locals of the caller stay where they are.
                     const inner_base = base + scope.locals.len;
-                    for (include.args, inner_base..) |arg, slot| {
-                        ops = ops ++ &[_]Op{.{ .set = .{ .slot = slot, .code = b.code(arg, scope, base) } }};
-                    }
-                    ops = ops ++ b.nodes(function.body, inner, inner_base);
+                    var args: []const Code = &.{};
+                    for (include.args) |arg| args = args ++ &[_]Code{b.code(arg, scope, base)};
+                    ops = ops ++ &[_]Op{.{ .args = .{ .slot = inner_base, .codes = args } }} ++ b.nodes(function.body, inner, inner_base);
                     continue;
                 },
                 .@"break" => .@"break",
@@ -651,6 +652,13 @@ const Runner = struct {
                     run.set(s.slot, try run.eval(s.code));
                     break :blk .next;
                 },
+                .args => |a| blk: {
+                    // All of them first: a capture in one uses the slots of the others.
+                    var values: []const Value = &.{};
+                    for (a.codes) |code| values = values ++ &[_]Value{try run.eval(code)};
+                    for (values, a.slot..) |v, slot| run.set(slot, v);
+                    break :blk .next;
+                },
                 .branch => |b| try run.exec(if (try run.holds(b.cond, b.captures, b.slot)) b.then else b.otherwise),
                 .cases => |s| blk: {
                     const body = try run.match(s.operand, s.cases);
@@ -756,7 +764,7 @@ const Runner = struct {
                     .bool => |b| fact.excludes(.{ .bool = b }),
                     .range => |r| (fact.min != null and r.to < fact.min.?) or (fact.max != null and r.from > fact.max.?) or
                         (r.from == r.to and fact.excludes(.{ .int = r.from })),
-                    .rest => false,
+                    .rest => !hasRest(v.unknown, fact, cases),
                 };
                 if (excluded) continue;
             }
@@ -792,6 +800,19 @@ const Runner = struct {
             .shape = case.shape,
         } });
         return case.body;
+    }
+
+    /// Whether an unknown value can still be something that no case names.
+    fn hasRest(u: Value.Unknown, fact: Fact, cases: []const Case) bool {
+        if (u.shape != .tags) return true;
+        for (u.shape.tags) |tag| {
+            if (fact.excludes(.{ .tag = tag })) continue;
+            const named = for (cases) |case| {
+                if (case.what == .tag and std.mem.eql(u8, case.what.tag, tag)) break true;
+            } else false;
+            if (!named) return true;
+        }
+        return false;
     }
 
     /// The text that `{{ v }}` produces.

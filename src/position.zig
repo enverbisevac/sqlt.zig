@@ -128,9 +128,9 @@ const Walker = struct {
                     const start = over.range.from.kind;
                     if (start == .int and start.int == 0) break .{ .name = capture.?.name, .id = capture.?.pos };
                 } else null;
-                states = try w.walkLoop(f.body, f.otherwise, states, index, f.pos);
+                states = try w.walkLoop(f.body, f.otherwise, states, index, null, f.pos);
             },
-            .@"while" => |l| states = try w.walkLoop(l.body, l.otherwise, states, null, l.pos),
+            .@"while" => |l| states = try w.walkLoop(l.body, l.otherwise, states, null, l.step, l.pos),
             .@"switch" => |s| {
                 var all: []const State = &.{};
                 for (s.prongs) |prong| all = try w.merge(all, try w.walk(prong.body, states), prong.pos);
@@ -165,6 +165,7 @@ const Walker = struct {
         otherwise: []const Node,
         from: []const State,
         index: ?Tracked,
+        step: ?Node.Assign,
         pos: usize,
     ) Error![]const State {
         const outer = .{ w.breaks, w.continues, w.tracked };
@@ -178,6 +179,9 @@ const Walker = struct {
         while (true) {
             var next = try w.merge(try w.walk(body, states), try w.forget(w.continues), pos);
             if (index) |i| next = try w.learn(next, i.id, true, pos);
+            if (step) |s| if (w.idOf(s.name)) |id| {
+                next = try w.learn(next, id, literalBool(s.value), s.pos);
+            };
             const all = try w.merge(states, next, pos);
             if (all.len == states.len) break;
             states = all;
@@ -818,6 +822,8 @@ test "loops, switches and early exits are followed on every path" {
         "SELECT 1 FROM t WHERE {% for (a) |x| %}a = {% if (b) %}{% break %}{% end %}1{% end %}{{ c }}",
         "SELECT 1 FROM t WHERE {% for (a) |x| %}{{ x }} = {% if (b) %}{% continue %}{% end %}1 AND {% end %} a",
         "SELECT 1 FROM t WHERE {% while (a) : (i += 1) %}{{ x }} = {% end %} a",
+        // The step of a loop changes the variable too.
+        "SELECT 1 FROM t WHERE a = 1{% var first = true %}{% while (a) : (first = false) %}{% if (!first) %} AND b = {{ c }}{% end %}{% end %}",
     });
 }
 
@@ -827,6 +833,7 @@ test "impossible paths are not followed" {
         "SELECT 1 FROM t WHERE a IN ({% for (a, 0..) |x, i| %}{% if (0 == i) %}:x{% else %}, :x{% end %}{% end %})",
         "SELECT 1 FROM t WHERE a IN ({% var first = true %}{% for (a) |x| %}{% if (!first) %}, {% end %}{% first = false %}:x{% end %})",
         "SELECT 1 FROM t WHERE a IN ({% var i = true %}{% for (a) |x| %}{% if (b) %}{% continue %}{% end %}{% if (i) %}{% i = false %}{% else %}, {% end %}:x{% end %})",
+        "SELECT 1 FROM t WHERE a IN ({% var first = true %}{% while (a) : (first = false) %}{% if (!first) %}, {% end %}:x{% end %})",
     });
     try expectAll(.param_not_as_value, &.{
         "SELECT 1 FROM t WHERE a IN ({% for (a, 0..) |x, i| %}{% if (i > 1) %}, {% end %}:x{% end %})",

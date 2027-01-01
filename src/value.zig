@@ -21,7 +21,13 @@ pub const Value = union(enum) {
         const T = @TypeOf(v);
         if (T == Value) return v;
         if (T == Blob) return .{ .blob = v.bytes };
-        if (comptime hasToSqlValue(T)) return v.toSqlValue(arena);
+        if (comptime hasToSqlValue(T)) {
+            if (comptime @typeInfo(@TypeOf(T.toSqlValue)).@"fn".param_types[0] == T) return v.toSqlValue(arena);
+            // Given a pointer, it may return a part of what that points to.
+            const kept = try arena.create(T);
+            kept.* = v;
+            return kept.toSqlValue(arena);
+        }
         if (comptime types.isString(T)) return .{ .text = v };
         return switch (@typeInfo(T)) {
             .null => .null,
