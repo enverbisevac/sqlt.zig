@@ -13,13 +13,54 @@ const Item = fn (*Parser) Error!void;
 
 /// Reads a statement that starts with a word no query starts with.
 pub fn parse(p: *Parser) Error!void {
+    const is_loose = isLoose(p);
+    parseOne(p) catch |err| {
+        if (!is_loose or !nearHole(p)) return err;
+        // The printed text can have what seems to be missing.
+        return skipStatement(p);
+    };
+    skipHoles(p);
+}
+
+fn parseOne(p: *Parser) Error!void {
     switch (p.dialect) {
         .postgres => try parsePostgres(p),
         .mysql => try parseMysql(p),
         .sqlite => try parseSqlite(p),
         .clickhouse => try parseClickHouse(p),
     }
-    skipHoles(p);
+}
+
+/// Whether this is one of the statements for administrators, of which any
+/// part may come from a template.
+fn isLoose(p: *const Parser) bool {
+    var tok = p.tok;
+    for (0..10) |i| {
+        if (tok.kind == .end or tok.kind == .lparen) return false;
+        if (tok.kind == .word) {
+            const text = p.sql[tok.start..tok.end];
+            for ([_][]const u8{ "TABLE", "TABLES", "VIEW", "INDEX", "TRIGGER", "AS", "ON" }) |word| if (equal(text, word)) return false;
+            if (i == 0) for ([_][]const u8{ "GRANT", "REVOKE", "COMMENT", "PREPARE" }) |word| if (equal(text, word)) return true;
+            for ([_][]const u8{
+                "USER",     "ROLE",     "EVENT", "FUNCTION", "PROCEDURE", "DOMAIN",    "AGGREGATE",  "TRANSFORM", "LANGUAGE", "PRIVILEGES", "MAPPING",
+                "SEQUENCE", "PASSWORD", "QUOTA", "PROFILE",  "POLICY",    "STATEMENT", "DICTIONARY",
+            }) |word| if (equal(text, word)) return true;
+        }
+        tok = p.after(tok);
+    }
+    return false;
+}
+
+/// Whether the error is at text that is only known when the program runs.
+fn nearHole(p: *const Parser) bool {
+    const at = p.failure.start;
+    if (at < p.sql.len and p.sql[at] == syntax.hole) return true;
+    const before = std.mem.trimEnd(u8, p.sql[0..@min(at, p.sql.len)], " \t\r\n");
+    return before.len > 0 and before[before.len - 1] == syntax.hole;
+}
+
+fn skipStatement(p: *Parser) void {
+    while (p.tok.kind != .end and p.tok.kind != .semicolon) p.advance();
 }
 
 // --- Words -------------------------------------------------------------------
@@ -145,6 +186,7 @@ fn parseNumber(p: *Parser) Error!void {
 }
 
 fn parseString(p: *Parser) Error!void {
+    if (p.dialect == .clickhouse and p.tok.kind == .lbrace) return p.parseBalanced();
     const is_string = switch (p.tok.kind) {
         .string, .param, .hole => true,
         .quoted => p.dialect == .mysql and p.sql[p.tok.start] == '"',
@@ -167,6 +209,79 @@ fn parseOptionValue(p: *Parser) Error!void {
 fn parseNamedOutline(p: *Parser) Error!void {
     if (atEnd(p) and p.tok.kind != .hole) return p.fail("a name");
     try p.parseOutline();
+}
+
+/// Words that an object can be called without quotes, so they only name its kind
+/// when a name follows: `GRANT a ON type TO b`.
+fn hasKind(p: *Parser, kinds: []const []const u8) bool {
+    for (kinds) |kind| if (follow(p, kind)) |next| {
+        if (next.keyword == .TO or next.keyword == .FROM) continue;
+        switch (next.kind) {
+            .word, .quoted, .string, .hole, .number, .param => {},
+            else => continue,
+        }
+        p.tok = next;
+        return true;
+    };
+    return false;
+}
+
+/// `name`, `name value` or `name = value` in the parentheses of EXPLAIN and VACUUM
+fn parseUtilityOption(p: *Parser) Error!void {
+    if (p.tok.kind != .word and p.tok.kind != .hole) return p.fail("an option");
+    p.advance();
+    if (!atItemEnd(p)) try parseOptionValue(p);
+}
+
+/// EXPLAIN and the statement to explain
+pub fn parseExplain(p: *Parser) Error!void {
+    p.advance();
+    switch (p.dialect) {
+        .postgres => {
+            if (p.at(.lparen) and !p.startsQuery(p.after(p.find(.lparen, .none).?))) {
+                try parseGroup(p, parseUtilityOption);
+            } else {
+                _ = hasAny(p, &.{ "ANALYZE", "ANALYSE" });
+                _ = has(p, "VERBOSE");
+            }
+        },
+        .sqlite => _ = has(p, "QUERY PLAN"),
+        .clickhouse => {
+            if (has(p, "CURRENT TRANSACTION")) return;
+            if (has(p, "TABLE OVERRIDE")) return p.parseOutline();
+            _ = hasAny(p, &.{ "AST", "SYNTAX", "QUERY TREE", "PLAN", "PIPELINE", "ESTIMATE" });
+            const next = p.peek();
+            if (p.tok.kind == .word and next.kind == .operator and p.sql[next.start] == '=') try p.parseSettings();
+        },
+        .mysql => {
+            var has_options = hasAny(p, &.{ "EXTENDED", "PARTITIONS", "ANALYZE" });
+            if (p.peek().kind == .operator and has(p, "FORMAT")) {
+                try p.expectOperator("=");
+                try parseOptionValue(p);
+                has_options = true;
+            }
+            if (has(p, "INTO")) try parseOptionValue(p);
+            if (has(p, "FOR")) {
+                if (!hasAny(p, &.{ "SCHEMA", "DATABASE" })) {
+                    _ = has(p, "CONNECTION");
+                    return p.parseExpr();
+                }
+                try parseName(p);
+            }
+            // DESCRIBE table column
+            if (!has_options and !p.startsStatement() and p.tok.kind != .hole) {
+                try p.parseTableName();
+                if (!atEnd(p)) try parseOptionValue(p);
+                return;
+            }
+        },
+    }
+    const is_hole = p.tok.kind == .hole;
+    skipHoles(p);
+    if (is_hole and atEnd(p)) return;
+    if (!p.startsStatement() and p.dialect == .postgres and !sees(p, "REFRESH")) return p.fail("a statement to explain");
+    if (atEnd(p) or sees(p, "EXPLAIN")) return p.fail("a statement to explain");
+    try p.parseStatement();
 }
 
 /// After the last constraint of a column that is known.
@@ -255,20 +370,17 @@ fn parsePostgres(p: *Parser) Error!void {
     }
     if (has(p, "COMMENT")) {
         try need(p, "ON");
-        try needAny(p, postgres_kinds ++ &[_][]const u8{ "COLUMN", "CONSTRAINT", "LARGE OBJECT" }, "TABLE, COLUMN or another kind of object");
-        while (!sees(p, "IS")) {
-            if (atEnd(p)) return p.fail("IS");
-            try p.parseBalanced();
-        }
+        try parseCommented(p);
         try need(p, "IS");
         if (!has(p, "NULL")) try parseString(p);
         return;
     }
     if (has(p, "REINDEX")) {
-        if (p.at(.lparen)) try p.parseBalanced();
-        try needAny(p, &.{ "INDEX", "TABLE", "SCHEMA", "DATABASE", "SYSTEM" }, "INDEX, TABLE, SCHEMA, DATABASE or SYSTEM");
+        if (p.at(.lparen)) try parseGroup(p, parseUtilityOption);
+        const is_whole = hasAny(p, &.{ "DATABASE", "SYSTEM" });
+        if (!is_whole) try needAny(p, &.{ "INDEX", "TABLE", "SCHEMA" }, "INDEX, TABLE, SCHEMA, DATABASE or SYSTEM");
         _ = has(p, "CONCURRENTLY");
-        if (!atEnd(p)) try p.parseTableName();
+        if (!is_whole or !atEnd(p)) try p.parseTableName();
         return;
     }
     if (has(p, "REFRESH")) {
@@ -298,53 +410,146 @@ fn parsePostgres(p: *Parser) Error!void {
     }
     if (has(p, "SAVEPOINT")) return parseName(p);
     if (has(p, "SET")) return parsePostgresSet(p);
-    if (hasAny(p, &.{ "ANALYZE", "ANALYSE", "VACUUM" })) {
-        if (p.at(.lparen)) try p.parseBalanced();
-        while (hasAny(p, &.{ "FULL", "FREEZE", "VERBOSE", "ANALYZE", "ANALYSE" })) {}
+    const vacuums = has(p, "VACUUM");
+    if (vacuums or hasAny(p, &.{ "ANALYZE", "ANALYSE" })) {
+        if (p.at(.lparen)) {
+            try parseGroup(p, parseUtilityOption);
+        } else {
+            if (vacuums) _ = has(p, "FULL");
+            if (vacuums) _ = has(p, "FREEZE");
+            _ = has(p, "VERBOSE");
+            if (vacuums) _ = hasAny(p, &.{ "ANALYZE", "ANALYSE" });
+        }
         if (!atEnd(p)) try parseList(p, parseAnalyzed);
         return;
     }
     if (hasAny(p, &.{ "RESET", "SHOW" })) {
         if (hasAny(p, &.{ "ALL", "SESSION AUTHORIZATION", "TIME ZONE", "TRANSACTION ISOLATION LEVEL" })) return;
-        return parseDottedName(p);
+        return parseParameterName(p);
+    }
+    if (sees(p, "GRANT") or sees(p, "REVOKE")) return parsePostgresGrant(p);
+    if (has(p, "NOTIFY")) {
+        try parseName(p);
+        if (p.skip(.comma)) try parseString(p);
+        return;
     }
     return parseOther(p, &.{
-        "CALL",    "CHECKPOINT", "CLOSE",    "CLUSTER", "COPY",    "DEALLOCATE", "DECLARE",
-        "DISCARD", "DO",         "EXECUTE",  "FETCH",   "GRANT",   "IMPORT",     "LISTEN",
-        "LOAD",    "LOCK",       "MOVE",     "NOTIFY",  "PREPARE", "REASSIGN",   "REPACK",
-        "REVOKE",  "SECURITY",   "UNLISTEN", "WAIT",
+        "CALL",    "CHECKPOINT", "CLOSE",   "CLUSTER",  "COPY",   "DEALLOCATE", "DECLARE",
+        "DISCARD", "DO",         "EXECUTE", "FETCH",    "IMPORT", "LISTEN",     "LOAD",
+        "LOCK",    "MOVE",       "PREPARE", "REASSIGN", "REPACK", "SECURITY",   "UNLISTEN",
+        "WAIT",
     });
 }
 
 /// A statement of which only the outline is checked.
 fn parseOther(p: *Parser, words: []const []const u8) Error!void {
-    if (sees(p, "GRANT") or sees(p, "REVOKE")) return parseGrant(p);
     if (!hasAny(p, words)) return p.fail("a statement");
     try p.parseOutline();
 }
 
-fn parseGrant(p: *Parser) Error!void {
-    const word = if (has(p, "GRANT")) "TO" else "FROM";
-    if (word.len == 4) try need(p, "REVOKE");
-    if (atEnd(p) or has(p, word)) return p.fail("privileges or roles");
-    while (!has(p, word)) {
-        if (atEnd(p)) return p.fail(word);
-        try p.parseBalanced();
+/// GRANT and REVOKE, for privileges on an object and for roles.
+fn parsePostgresGrant(p: *Parser) Error!void {
+    const grants = has(p, "GRANT");
+    if (!grants) {
+        try need(p, "REVOKE");
+        _ = hasAny(p, &.{ "GRANT OPTION FOR", "ADMIN OPTION FOR", "INHERIT OPTION FOR", "SET OPTION FOR" });
     }
-    if (p.dialect != .postgres) return parseNamedOutline(p);
+    try parsePostgresPrivileges(p);
+    const has_object = has(p, "ON");
+    if (has_object) try parsePrivilegeTarget(p);
+    try need(p, if (grants) "TO" else "FROM");
     try parseList(p, parseGrantee);
-    parseBehavior(p);
-    if (has(p, "WITH")) return p.parseOutline();
+    if (grants and has(p, "WITH")) {
+        if (has_object) try need(p, "GRANT OPTION") else try parseList(p, parseMembershipOption);
+    }
     if (has(p, "GRANTED")) {
         try need(p, "BY");
         try parsePostgresRole(p);
-        parseBehavior(p);
     }
+    if (!grants) parseBehavior(p);
+}
+
+/// Privileges or the names of roles
+fn parsePostgresPrivileges(p: *Parser) Error!void {
+    if (has(p, "ALL")) {
+        _ = has(p, "PRIVILEGES");
+        if (p.at(.lparen)) try parseGroup(p, parseColumnName);
+        return;
+    }
+    try parseList(p, parsePostgresPrivilege);
+}
+
+fn parsePostgresPrivilege(p: *Parser) Error!void {
+    if (!hasAny(p, &.{ "SELECT", "REFERENCES", "CREATE", "ALTER SYSTEM" })) try p.expectName("a privilege or role");
+    if (p.at(.lparen)) try parseGroup(p, parseColumnName);
+    skipHoles(p);
+}
+
+/// What privileges are granted on
+fn parsePrivilegeTarget(p: *Parser) Error!void {
+    if (hasAny(p, &.{ "ALL TABLES", "ALL SEQUENCES", "ALL FUNCTIONS", "ALL PROCEDURES", "ALL ROUTINES" })) {
+        try need(p, "IN SCHEMA");
+        return parseList(p, parseName);
+    }
+    if (hasKind(p, &.{ "FUNCTION", "PROCEDURE", "ROUTINE" })) return parseList(p, parseSignature);
+    if (hasKind(p, &.{"LARGE OBJECT"})) return parseList(p, parseNumber);
+    _ = hasKind(p, &.{
+        "TABLESPACE", "TABLE", "SEQUENCE", "FOREIGN DATA WRAPPER", "FOREIGN SERVER", "DATABASE", "DOMAIN", "LANGUAGE", "SCHEMA", "TYPE", "PARAMETER", "PROPERTY GRAPH",
+    });
+    try parseList(p, parseTableName);
+}
+
+/// `ADMIN OPTION`, `INHERIT TRUE`
+fn parseMembershipOption(p: *Parser) Error!void {
+    try needAny(p, &.{ "ADMIN", "INHERIT", "SET" }, "ADMIN OPTION, INHERIT or SET");
+    try needAny(p, &.{ "OPTION", "TRUE", "FALSE" }, "OPTION, TRUE or FALSE");
 }
 
 fn parseGrantee(p: *Parser) Error!void {
     if (p.peek().kind == .word and p.peek().keyword != .WITH) _ = has(p, "GROUP");
     try parsePostgresRole(p);
+}
+
+/// The object of COMMENT ON, up to IS
+fn parseCommented(p: *Parser) Error!void {
+    if (hasAny(p, &.{ "FUNCTION", "PROCEDURE", "ROUTINE" })) return parseSignature(p);
+    if (has(p, "AGGREGATE")) return parseAggregate(p);
+    if (hasAny(p, &.{ "CONSTRAINT", "TRIGGER", "POLICY", "RULE" })) {
+        try parseName(p);
+        try need(p, "ON");
+        _ = hasKind(p, &.{"DOMAIN"});
+        return p.parseTableName();
+    }
+    if (has(p, "COLUMN")) return parseDottedName(p);
+    if (hasAny(p, &.{ "TABLESPACE", "TABLE", "MATERIALIZED VIEW", "VIEW", "INDEX", "SEQUENCE", "FOREIGN TABLE", "SCHEMA", "EXTENSION", "DATABASE", "ROLE" })) return p.parseTableName();
+    try needAny(p, postgres_kinds ++ &[_][]const u8{"LARGE OBJECT"}, "TABLE, COLUMN or another kind of object");
+    while (!sees(p, "IS")) {
+        if (atEnd(p)) return p.fail("IS");
+        try p.parseBalanced();
+    }
+}
+
+/// `name(*)` or `name(types ORDER BY types)`
+fn parseAggregate(p: *Parser) Error!void {
+    try parseDottedName(p);
+    try parseAggregateArgs(p);
+}
+
+fn parseAggregateArgs(p: *Parser) Error!void {
+    try p.expect(.lparen, "(");
+    if (!p.skipOperator("*")) {
+        if (!sees(p, "ORDER BY")) try parseList(p, parseParameter);
+        if (has(p, "ORDER BY")) try parseList(p, parseParameter);
+    }
+    try p.expect(.rparen, ", or )");
+}
+
+/// FOR role SERVER name
+fn parseUserMapping(p: *Parser) Error!void {
+    try need(p, "FOR");
+    if (!has(p, "USER")) try parsePostgresRole(p);
+    try need(p, "SERVER");
+    try parseName(p);
 }
 
 /// `table` or `table (columns)`
@@ -419,12 +624,25 @@ fn createPostgres(p: *Parser) Error!void {
     if (!replaces and has(p, "SEQUENCE")) return createPostgresSequence(p);
     if (is_temporary) return p.fail("TABLE, VIEW or SEQUENCE");
     if (hasAny(p, &.{ "FUNCTION", "PROCEDURE" })) return createPostgresFunction(p);
-    if (hasAny(p, &.{ "TRIGGER", "CONSTRAINT TRIGGER" })) return createPostgresTrigger(p);
+    if (has(p, "TRIGGER")) return createPostgresTrigger(p, false);
+    if (has(p, "CONSTRAINT TRIGGER")) return createPostgresTrigger(p, true);
     if (has(p, "RULE")) return createPostgresRule(p);
-    if (replaces) {
-        try needAny(p, &.{ "AGGREGATE", "TRANSFORM", "TRUSTED LANGUAGE", "TRUSTED PROCEDURAL LANGUAGE", "PROCEDURAL LANGUAGE", "LANGUAGE" }, "VIEW, FUNCTION, PROCEDURE, TRIGGER or RULE");
-        return parseNamedOutline(p);
+    if (has(p, "DEFAULT CONVERSION")) return parseNamedOutline(p);
+    if (try createPostgresLanguage(p)) return;
+    if (has(p, "AGGREGATE")) {
+        try parseDottedName(p);
+        // The older form has all in one pair of parentheses.
+        if (p.tok.kind != .lparen or p.afterGroup(p.tok).kind == .lparen) try parseAggregateArgs(p);
+        return parseGroup(p, parseDefinition);
     }
+    if (has(p, "TRANSFORM")) {
+        try need(p, "FOR");
+        try p.parseType();
+        try need(p, "LANGUAGE");
+        try parseName(p);
+        return parseGroup(p, parseTransform);
+    }
+    if (replaces) return p.fail("VIEW, FUNCTION, PROCEDURE, TRIGGER or RULE");
     if (has(p, "TYPE")) return createPostgresType(p);
     if (has(p, "DOMAIN")) {
         try parseDottedName(p);
@@ -452,7 +670,19 @@ fn createPostgres(p: *Parser) Error!void {
         }
     }
     if (has(p, "POLICY")) return createPostgresPolicy(p);
-    if (has(p, "FOREIGN TABLE")) return createPostgresTable(p);
+    if (has(p, "FOREIGN TABLE")) {
+        try createPostgresTable(p);
+        try need(p, "SERVER");
+        try parseName(p);
+        if (has(p, "OPTIONS")) try parseGroup(p, parseGenericOption);
+        return;
+    }
+    if (has(p, "USER MAPPING")) {
+        try parseIfNotExists(p);
+        try parseUserMapping(p);
+        if (has(p, "OPTIONS")) try parseGroup(p, parseGenericOption);
+        return;
+    }
     if (!sees(p, "USER MAPPING") and hasAny(p, &.{ "ROLE", "USER", "GROUP" })) {
         try p.expectName("a role");
         return parseRoleOptions(p);
@@ -461,6 +691,7 @@ fn createPostgres(p: *Parser) Error!void {
         try parseName(p);
         return parseDatabaseOptions(p);
     }
+    if (sees(p, "OPERATOR") and !sees(p, "OPERATOR CLASS") and !sees(p, "OPERATOR FAMILY")) return createPostgresOperator(p);
     for (postgres_kinds) |kind| if (has(p, kind)) return parseNamedOutline(p);
     return p.fail(expected_kind);
 }
@@ -490,6 +721,34 @@ fn parseOption(p: *Parser) Error!void {
     if (is_hole) skipHoles(p);
 }
 
+/// A property of a type: `name` or `name = value`, where the value can be a type.
+fn parseDefinition(p: *Parser) Error!void {
+    if (p.tok.kind != .word and !p.atName()) return p.fail("a property");
+    p.advance();
+    if (!p.skipOperator("=")) return skipHoles(p);
+    // COMMUTATOR = OPERATOR(s.=)
+    if (has(p, "OPERATOR")) return p.parseBalanced();
+    if (p.tok.kind == .word and !p.isReserved(p.tok.keyword)) return p.parseType();
+    // SORTOP = <
+    if (p.tok.kind == .operator and p.peek().kind != .number) return p.advance();
+    try parseOptionValue(p);
+    try p.parseDotted();
+}
+
+/// OPERATOR s.=== (LEFTARG = int, FUNCTION = f)
+fn createPostgresOperator(p: *Parser) Error!void {
+    try need(p, "OPERATOR");
+    while (p.peek().kind == .dot) {
+        try parseName(p);
+        p.advance();
+    }
+    if (p.tok.kind == .hole) return p.parseOutline();
+    if (p.tok.kind != .operator) return p.fail("an operator");
+    p.advance();
+    skipHoles(p);
+    try parseGroup(p, parseDefinition);
+}
+
 /// An option of a foreign object: `name 'value'`
 fn parseGenericOption(p: *Parser) Error!void {
     const drops = has(p, "DROP");
@@ -502,7 +761,9 @@ fn parseGenericOption(p: *Parser) Error!void {
 fn parseRoleOptions(p: *Parser) Error!void {
     _ = has(p, "WITH");
     while (true) {
-        if (has(p, "PASSWORD") or has(p, "ENCRYPTED PASSWORD")) {
+        if (has(p, "ENCRYPTED PASSWORD")) {
+            try parseString(p);
+        } else if (has(p, "PASSWORD")) {
             if (!has(p, "NULL")) try parseString(p);
         } else if (has(p, "CONNECTION")) {
             try need(p, "LIMIT");
@@ -535,15 +796,20 @@ fn parseDatabaseOptions(p: *Parser) Error!void {
 /// `name = value`, `name TO value` and the other forms of SET
 fn parseSetting(p: *Parser) Error!void {
     if (has(p, "TIME ZONE")) {
-        if (has(p, "INTERVAL")) try parseString(p) else try parseOptionValue(p);
+        if (sees(p, "INTERVAL")) try p.parseExpr() else try parseOptionValue(p);
         return skipHoles(p);
     }
-    try p.expectName("a parameter");
-    try p.parseDotted();
+    try parseParameterName(p);
     if (has(p, "FROM")) return need(p, "CURRENT");
     if (!has(p, "TO") and !p.skipOperator("=")) return p.fail("TO or =");
     if (sees(p, "NULL")) return p.fail("a value, or DEFAULT to reset it");
     try parseList(p, parseOptionValue);
+}
+
+/// The name of a parameter, which extensions can give any number of parts
+fn parseParameterName(p: *Parser) Error!void {
+    try p.expectName("a parameter");
+    while (p.skip(.dot)) try p.expectName("a name");
 }
 
 /// SET and RESET in an ALTER; false for anything else.
@@ -551,16 +817,18 @@ fn parseAlteredSetting(p: *Parser) Error!bool {
     if (has(p, "SET")) {
         try parseSetting(p);
     } else if (has(p, "RESET")) {
-        if (!has(p, "ALL")) try parseDottedName(p);
+        if (!has(p, "ALL")) try parseParameterName(p);
     } else return false;
     return true;
 }
 
 fn parsePostgresSet(p: *Parser) Error!void {
-    if (has(p, "SESSION CHARACTERISTICS")) {
+    // SESSION and LOCAL can also stand before these.
+    if (hasAny(p, &.{ "SESSION CHARACTERISTICS", "SESSION SESSION CHARACTERISTICS", "LOCAL SESSION CHARACTERISTICS" })) {
         try need(p, "AS TRANSACTION");
         return parseTransactionModes(p);
     }
+    if (hasAny(p, &.{ "SESSION AUTHORIZATION", "SESSION SESSION AUTHORIZATION", "LOCAL SESSION AUTHORIZATION" })) return parseOptionValue(p);
     // SESSION can also be the prefix of a parameter.
     if (p.peek().kind == .word and !sees(p, "SESSION TO") and !sees(p, "LOCAL TO")) _ = hasAny(p, &.{ "SESSION", "LOCAL" });
     if (has(p, "CONSTRAINTS")) {
@@ -572,9 +840,14 @@ fn parsePostgresSet(p: *Parser) Error!void {
         if (has(p, "SNAPSHOT")) return parseString(p);
         return parseTransactionModes(p);
     }
-    if (hasAny(p, &.{ "AUTHORIZATION", "ROLE", "NAMES", "SCHEMA", "CATALOG", "XML OPTION" })) {
-        if (!atEnd(p)) try parseOptionValue(p);
-        return;
+    if (has(p, "XML OPTION")) return needAny(p, &.{ "DOCUMENT", "CONTENT" }, "DOCUMENT or CONTENT");
+    // Without a value, SET NAMES takes the default.
+    if (has(p, "NAMES")) return if (!atEnd(p)) parseOptionValue(p);
+    // Each of these can also be a parameter.
+    for ([_][]const u8{ "ROLE", "SCHEMA", "CATALOG" }) |word| {
+        if (!sees(p, word) or p.peek().keyword == .TO or p.peek().kind == .operator) continue;
+        try need(p, word);
+        return parseOptionValue(p);
     }
     return parseSetting(p);
 }
@@ -627,11 +900,6 @@ fn createPostgresTable(p: *Parser) Error!void {
     } else _ = has(p, "WITHOUT OIDS");
     if (has(p, "ON COMMIT")) try needAny(p, &.{ "DROP", "DELETE ROWS", "PRESERVE ROWS" }, "DROP, DELETE ROWS or PRESERVE ROWS");
     if (has(p, "TABLESPACE")) try parseName(p);
-    if (has(p, "SERVER")) {
-        try parseName(p);
-        if (has(p, "OPTIONS")) try parseGroup(p, parseGenericOption);
-        return;
-    }
     if (sees(p, "AS") and !has_types) {
         try need(p, "AS");
         if (has(p, "EXECUTE")) {
@@ -815,11 +1083,16 @@ fn parsePartitionBound(p: *Parser) Error!void {
     if (!has(p, "FOR")) return p.fail("FOR VALUES or DEFAULT");
     try need(p, "VALUES");
     if (has(p, "IN")) return p.parseParens();
-    if (has(p, "WITH")) return p.parseBalanced();
+    if (has(p, "WITH")) return parseGroup(p, parseHashBound);
     if (!has(p, "FROM")) return p.fail("IN, FROM or WITH");
     try p.parseParens();
     try need(p, "TO");
     try p.parseParens();
+}
+
+fn parseHashBound(p: *Parser) Error!void {
+    try needAny(p, &.{ "MODULUS", "REMAINDER" }, "MODULUS or REMAINDER");
+    try parseNumber(p);
 }
 
 /// From after INDEX.
@@ -903,7 +1176,7 @@ fn parseSequenceOption(p: *Parser) Error!bool {
 
 fn createPostgresType(p: *Parser) Error!void {
     try parseDottedName(p);
-    if (p.at(.lparen)) return p.parseBalanced();
+    if (p.at(.lparen)) return parseGroup(p, parseDefinition);
     if (!has(p, "AS")) return;
     if (has(p, "ENUM")) {
         try p.expect(.lparen, "(");
@@ -912,7 +1185,7 @@ fn createPostgresType(p: *Parser) Error!void {
         skipHoles(p);
         return p.expect(.rparen, ", or )");
     }
-    if (has(p, "RANGE")) return p.parseBalanced();
+    if (has(p, "RANGE")) return parseGroup(p, parseDefinition);
     if (!p.at(.lparen)) return p.fail("ENUM, RANGE or (");
     try p.expect(.lparen, "(");
     if (p.skip(.rparen)) return;
@@ -930,7 +1203,7 @@ fn parseAttribute(p: *Parser) Error!void {
     skipHoles(p);
 }
 
-fn createPostgresTrigger(p: *Parser) Error!void {
+fn createPostgresTrigger(p: *Parser, is_constraint: bool) Error!void {
     try parseName(p);
     try needAny(p, &.{ "BEFORE", "AFTER", "INSTEAD OF" }, "BEFORE, AFTER or INSTEAD OF");
     while (true) {
@@ -941,8 +1214,10 @@ fn createPostgresTrigger(p: *Parser) Error!void {
     }
     try need(p, "ON");
     try p.parseTableName();
-    if (has(p, "FROM")) try p.parseTableName();
-    while (try parseConstraintAttribute(p)) {}
+    if (is_constraint) {
+        if (has(p, "FROM")) try p.parseTableName();
+        while (try parseConstraintAttribute(p)) {}
+    }
     if (has(p, "REFERENCING")) while (hasAny(p, &.{ "OLD", "NEW" })) {
         try needAny(p, &.{ "TABLE", "ROW" }, "TABLE");
         _ = has(p, "AS");
@@ -960,6 +1235,23 @@ fn createPostgresTrigger(p: *Parser) Error!void {
     if (p.skip(.rparen)) return;
     try parseList(p, parseOptionValue);
     try p.expect(.rparen, ", or )");
+}
+
+/// [TRUSTED] [PROCEDURAL] LANGUAGE; false for anything else.
+fn createPostgresLanguage(p: *Parser) Error!bool {
+    if (!hasAny(p, &.{ "TRUSTED LANGUAGE", "TRUSTED PROCEDURAL LANGUAGE", "PROCEDURAL LANGUAGE", "LANGUAGE" })) return false;
+    try parseName(p);
+    if (!has(p, "HANDLER")) return true;
+    try parseDottedName(p);
+    if (has(p, "INLINE")) try parseDottedName(p);
+    if (has(p, "VALIDATOR")) try parseDottedName(p) else _ = has(p, "NO VALIDATOR");
+    return true;
+}
+
+fn parseTransform(p: *Parser) Error!void {
+    try needAny(p, &.{ "FROM", "TO" }, "FROM SQL or TO SQL");
+    try need(p, "SQL WITH FUNCTION");
+    try parseSignature(p);
 }
 
 fn createPostgresRule(p: *Parser) Error!void {
@@ -1033,6 +1325,7 @@ fn createPostgresFunction(p: *Parser) Error!void {
             try need(p, "ATOMIC");
             while (!has(p, "END")) {
                 if (p.at(.end)) return p.fail("END");
+                if (p.skip(.semicolon)) continue;
                 if (has(p, "RETURN")) try p.parseExpr() else try p.parseStatement();
                 try p.expect(.semicolon, "a semicolon");
             }
@@ -1053,7 +1346,7 @@ fn parseParameter(p: *Parser) Error!void {
         .word => !seesAny(p, &.{
             "DOUBLE PRECISION",  "CHARACTER VARYING", "CHAR VARYING", "BIT VARYING",        "TIMESTAMP WITH",
             "TIMESTAMP WITHOUT", "TIME WITH",         "TIME WITHOUT", "NATIONAL CHARACTER", "NATIONAL CHAR",
-        }) and next.keyword != .DEFAULT and !(next.keyword == .ARRAY),
+        }) and next.keyword != .DEFAULT and next.keyword != .ARRAY and next.keyword != .ORDER,
         .quoted, .hole => true,
         else => false,
     };
@@ -1076,7 +1369,12 @@ fn alterPostgres(p: *Parser) Error!void {
     skipHoles(p);
     if (hasAny(p, &.{ "TABLE ALL", "INDEX ALL", "MATERIALIZED VIEW ALL" })) {
         try need(p, "IN TABLESPACE");
-        return parseNamedOutline(p);
+        try parseName(p);
+        if (has(p, "OWNED BY")) try parseList(p, parsePostgresRole);
+        try need(p, "SET TABLESPACE");
+        try parseName(p);
+        _ = has(p, "NOWAIT");
+        return;
     }
     if (hasAny(p, &.{ "TABLE", "MATERIALIZED VIEW", "VIEW", "INDEX", "FOREIGN TABLE" })) {
         try parseIfExists(p);
@@ -1122,9 +1420,16 @@ fn alterPostgres(p: *Parser) Error!void {
             return parseString(p);
         }
         if (try alterPostgresObject(p)) return;
-        if (has(p, "SET")) return p.parseBalanced();
+        if (has(p, "SET")) return parseOptions(p);
         return parseList(p, alterPostgresAttribute);
     }
+    if (has(p, "DOMAIN")) return alterPostgresDomain(p);
+    if (has(p, "USER MAPPING")) {
+        try parseUserMapping(p);
+        try need(p, "OPTIONS");
+        return parseGroup(p, parseGenericOption);
+    }
+    if (has(p, "DEFAULT PRIVILEGES")) return alterDefaultPrivileges(p);
     if (has(p, "POLICY")) {
         try parseIfExists(p);
         try parseName(p);
@@ -1133,19 +1438,29 @@ fn alterPostgres(p: *Parser) Error!void {
         if (has(p, "RENAME TO")) return parseName(p);
         return parsePolicyRest(p);
     }
-    if (!sees(p, "USER MAPPING") and hasAny(p, &.{ "ROLE", "USER", "GROUP" })) {
+    if (has(p, "GROUP")) {
+        // ALTER GROUP ADD USER a would otherwise be a group called add.
+        if (sees(p, "ADD USER") or sees(p, "DROP USER")) return p.fail("a role");
+        try parsePostgresRole(p);
+        if (p.tok.kind == .hole and atEnd(p)) return;
+        if (has(p, "RENAME TO")) return parseName(p);
+        try needAny(p, &.{ "ADD USER", "DROP USER" }, "ADD USER, DROP USER or RENAME TO");
+        return parseList(p, parsePostgresRole);
+    }
+    if (hasAny(p, &.{ "ROLE", "USER" })) {
         if (!has(p, "ALL")) try parsePostgresRole(p);
         if (has(p, "RENAME TO")) return parseName(p);
         if (has(p, "IN DATABASE")) try parseName(p);
         if (try parseAlteredSetting(p)) return;
-        if (hasAny(p, &.{ "ADD USER", "DROP USER" })) return parseList(p, parsePostgresRole);
         return parseRoleOptions(p);
     }
     if (has(p, "DATABASE")) {
         try parseName(p);
         if (has(p, "RENAME TO") or has(p, "SET TABLESPACE")) return parseName(p);
         if (has(p, "OWNER TO")) return parsePostgresRole(p);
-        if (try parseAlteredSetting(p) or has(p, "REFRESH COLLATION VERSION")) return;
+        if (try parseAlteredSetting(p)) return;
+        if (sees(p, "REFRESH")) return need(p, "REFRESH COLLATION VERSION");
+        if (sees(p, "RENAME")) return need(p, "RENAME TO");
         return parseDatabaseOptions(p);
     }
     if (has(p, "SYSTEM")) {
@@ -1153,8 +1468,58 @@ fn alterPostgres(p: *Parser) Error!void {
         return;
     }
     for (postgres_kinds) |kind| if (has(p, kind)) return parseNamedOutline(p);
-    if (hasAny(p, &.{ "DEFAULT PRIVILEGES", "CONSTRAINT", "LARGE OBJECT" })) return parseNamedOutline(p);
+    if (hasAny(p, &.{ "CONSTRAINT", "LARGE OBJECT" })) return parseNamedOutline(p);
     return p.fail("TABLE or another kind of object");
+}
+
+/// ALTER DOMAIN, from after DOMAIN
+fn alterPostgresDomain(p: *Parser) Error!void {
+    try parseDottedName(p);
+    if (p.tok.kind == .hole and atEnd(p)) return;
+    if (try alterPostgresObject(p)) return;
+    if (has(p, "ADD")) {
+        if (has(p, "CONSTRAINT")) try parseName(p);
+        if (!has(p, "NOT NULL")) {
+            try need(p, "CHECK");
+            try parseCondition(p);
+        }
+        _ = has(p, "NOT VALID");
+        return;
+    }
+    if (has(p, "DROP CONSTRAINT")) {
+        try parseIfExists(p);
+        try parseName(p);
+        return parseBehavior(p);
+    }
+    if (hasAny(p, &.{ "DROP DEFAULT", "DROP NOT NULL", "SET NOT NULL" })) return;
+    if (has(p, "SET DEFAULT")) return p.parseExpr();
+    if (has(p, "VALIDATE CONSTRAINT")) return parseName(p);
+    if (has(p, "OWNER TO")) return parsePostgresRole(p);
+    return p.fail("ADD, DROP, SET, RENAME or another change");
+}
+
+/// From after ALTER DEFAULT PRIVILEGES
+fn alterDefaultPrivileges(p: *Parser) Error!void {
+    while (true) {
+        if (has(p, "FOR")) {
+            try needAny(p, &.{ "ROLE", "USER" }, "ROLE");
+            try parseList(p, parsePostgresRole);
+        } else if (has(p, "IN")) {
+            try need(p, "SCHEMA");
+            try parseList(p, parseName);
+        } else break;
+    }
+    const grants = has(p, "GRANT");
+    if (!grants) {
+        if (!has(p, "REVOKE")) return p.fail("GRANT or REVOKE");
+        _ = has(p, "GRANT OPTION FOR");
+    }
+    try parsePostgresPrivileges(p);
+    try need(p, "ON");
+    try needAny(p, &.{ "TABLES", "SEQUENCES", "FUNCTIONS", "ROUTINES", "TYPES", "SCHEMAS", "LARGE OBJECTS" }, "TABLES, SEQUENCES, FUNCTIONS, ROUTINES, TYPES or SCHEMAS");
+    try need(p, if (grants) "TO" else "FROM");
+    try parseList(p, parseGrantee);
+    if (!grants) parseBehavior(p) else if (has(p, "WITH")) try need(p, "GRANT OPTION");
 }
 
 /// The changes that most objects share, which come alone.
@@ -1359,7 +1724,15 @@ fn dropPostgres(p: *Parser) Error!void {
         try parseList(p, parseSignature);
         return parseBehavior(p);
     }
-    if (has(p, "USER MAPPING")) return parseNamedOutline(p);
+    if (has(p, "AGGREGATE")) {
+        try parseIfExists(p);
+        try parseList(p, parseAggregate);
+        return parseBehavior(p);
+    }
+    if (has(p, "USER MAPPING")) {
+        try parseIfExists(p);
+        return parseUserMapping(p);
+    }
     if (hasAny(p, &.{ "ROLE", "USER", "GROUP" })) {
         try parseIfExists(p);
         return parseList(p, parsePostgresRole);
@@ -1368,7 +1741,7 @@ fn dropPostgres(p: *Parser) Error!void {
         try parseIfExists(p);
         try parseName(p);
         const has_with = has(p, "WITH");
-        if (has_with or p.at(.lparen)) try p.parseBalanced();
+        if (has_with or p.at(.lparen)) try parseGroup(p, parseForce);
         return;
     }
     if (has(p, "OWNED")) {
@@ -1378,6 +1751,10 @@ fn dropPostgres(p: *Parser) Error!void {
     }
     for (postgres_kinds) |kind| if (has(p, kind)) return parseNamedOutline(p);
     return p.fail(expected_kind);
+}
+
+fn parseForce(p: *Parser) Error!void {
+    try need(p, "FORCE");
 }
 
 /// `name` or `name(types)`
@@ -1680,10 +2057,13 @@ fn parseMysql(p: *Parser) Error!void {
     if (has(p, "DROP")) return dropMysql(p);
     if (has(p, "TRUNCATE")) {
         _ = has(p, "TABLE");
-        return p.parseTableName();
+        try p.parseTableName();
+        return parseMysqlWait(p);
     }
     if (has(p, "RENAME")) {
-        if (!has(p, "USER")) try needAny(p, &.{ "TABLE", "TABLES" }, "TABLE or USER") else return parseNamedOutline(p);
+        if (has(p, "USER")) return parseList(p, parseMysqlUserRenaming);
+        try needAny(p, &.{ "TABLE", "TABLES" }, "TABLE or USER");
+        try parseIfExists(p);
         return parseList(p, parseRenaming);
     }
     if (has(p, "START TRANSACTION")) {
@@ -1719,12 +2099,177 @@ fn parseMysql(p: *Parser) Error!void {
         _ = has(p, "WORK");
         return;
     }
+    if (sees(p, "DESCRIBE") or sees(p, "DESC")) {
+        skipHoles(p);
+        return parseExplain(p);
+    }
+    if (sees(p, "GRANT") or sees(p, "REVOKE")) return parseMysqlGrant(p);
+    if (has(p, "PREPARE")) {
+        try parseName(p);
+        try need(p, "FROM");
+        return p.parseExpr();
+    }
     return parseOther(p, &.{
-        "ANALYZE", "BINLOG",   "CACHE",  "CALL",      "CHANGE",  "CHECK", "CHECKSUM", "CLONE", "DEALLOCATE", "DELIMITER",
-        "DESC",    "DESCRIBE", "DO",     "EXECUTE",   "FLUSH",   "GRANT", "HANDLER",  "HELP",  "IMPORT",     "INSTALL",
-        "KILL",    "LOAD",     "LOCK",   "OPTIMIZE",  "PREPARE", "PURGE", "REPAIR",   "RESET", "RESTART",    "REVOKE",
-        "SHOW",    "SHUTDOWN", "SIGNAL", "UNINSTALL", "UNLOCK",  "USE",   "XA",
+        "ANALYZE", "BACKUP",  "BINLOG", "CACHE",   "CALL", "CHANGE",   "CHECK",   "CHECKSUM",  "CLONE",  "DEALLOCATE", "DELIMITER",
+        "DO",      "EXECUTE", "FLUSH",  "HANDLER", "HELP", "IMPORT",   "INSTALL", "KILL",      "LOAD",   "LOCK",       "OPTIMIZE",
+        "PURGE",   "REPAIR",  "RESET",  "RESTART", "SHOW", "SHUTDOWN", "SIGNAL",  "UNINSTALL", "UNLOCK", "USE",        "XA",
     });
+}
+
+/// 'name'@'host' or the name of a role
+fn parseMysqlUser(p: *Parser) Error!void {
+    const is_user = sees(p, "USER") and p.peek().kind == .lparen;
+    if (has(p, "CURRENT_USER") or is_user) {
+        if (is_user) p.advance();
+        if (p.skip(.lparen)) try p.expect(.rparen, ")");
+        return;
+    }
+    if (p.tok.kind == .string or p.tok.kind == .param) p.advance() else try p.expectName("a user or role");
+    skipHost(p);
+}
+
+/// The host of a user, which is read as a variable, perhaps followed by parts: @a.b, @127.0.0.1
+fn skipHost(p: *Parser) void {
+    if (p.tok.kind != .param) return;
+    while (true) {
+        const end = p.tok.end;
+        p.advance();
+        // @'%'IDENTIFIED BY 'x'
+        if (p.tok.start != end or p.sql[end - 1] == '\'' or p.sql[end - 1] == '"' or p.sql[end - 1] == '`') return;
+        if (p.tok.kind != .dot and p.tok.kind != .word and p.tok.kind != .number and p.tok.kind != .param) return;
+    }
+}
+
+fn parseMysqlUserRenaming(p: *Parser) Error!void {
+    try parseMysqlUser(p);
+    try need(p, "TO");
+    try parseMysqlUser(p);
+}
+
+/// A user of CREATE USER and ALTER USER, and how it is known
+fn parseMysqlAccount(p: *Parser) Error!void {
+    try parseMysqlUser(p);
+    if (p.tok.kind == .hole) return skipHoles(p);
+    if (has(p, "IDENTIFIED")) {
+        try needAny(p, &.{ "BY", "WITH", "VIA" }, "BY or WITH");
+        if (atEnd(p)) return p.fail("a value");
+        while (!p.at(.comma) and !atEnd(p) and !seesAny(p, mysql_account_options)) try p.parseBalanced();
+    } else if (!atItemEnd(p) and !seesAny(p, mysql_account_options)) return p.fail("IDENTIFIED BY or another option");
+}
+
+const mysql_account_options: []const []const u8 = &.{
+    "DEFAULT ROLE", "REQUIRE", "WITH", "PASSWORD", "ACCOUNT", "COMMENT", "ATTRIBUTE", "FAILED_LOGIN_ATTEMPTS", "PASSWORD_LOCK_TIME",
+    "ADD",          "MODIFY",  "DROP", "DISCARD",  "REPLACE", "RETAIN",  "INITIATE",  "FINISH",
+};
+
+fn parseMysqlGrant(p: *Parser) Error!void {
+    const grants = has(p, "GRANT");
+    if (!grants) {
+        try need(p, "REVOKE");
+        try parseIfExists(p);
+    }
+    if (has(p, "PROXY")) {
+        try need(p, "ON");
+        try parseMysqlUser(p);
+    } else {
+        try parseList(p, parseMysqlPrivilege);
+        if (has(p, "ON")) {
+            _ = hasKind(p, &.{ "TABLE", "FUNCTION", "PROCEDURE", "PACKAGE BODY", "PACKAGE" });
+            // *, *.*, d.* or d.t
+            if (!p.skipOperator("*")) try p.expectName("a table, d.* or *.*");
+            if (p.skip(.dot) and !p.skipOperator("*")) try p.expectName("a table or *");
+        }
+    }
+    try need(p, if (grants) "TO" else "FROM");
+    try parseList(p, parseMysqlGrantee);
+    skipHoles(p);
+    if (!grants) {
+        _ = has(p, "IGNORE UNKNOWN USER");
+        return;
+    }
+    if (atEnd(p)) return;
+    if (!seesAny(p, &.{ "WITH", "REQUIRE", "AS" })) return p.fail("WITH, or the end of the statement");
+    try p.parseOutline();
+}
+
+/// A user, in MariaDB with its password
+fn parseMysqlGrantee(p: *Parser) Error!void {
+    try parseMysqlUser(p);
+    if (!has(p, "IDENTIFIED")) return;
+    try needAny(p, &.{ "BY", "WITH", "VIA" }, "BY or WITH");
+    while (!p.at(.comma) and !atEnd(p) and !seesAny(p, &.{ "WITH", "REQUIRE" })) try p.parseBalanced();
+}
+
+/// A privilege or a role
+fn parseMysqlPrivilege(p: *Parser) Error!void {
+    if (has(p, "ALL")) {
+        _ = has(p, "PRIVILEGES");
+        return;
+    }
+    if (!hasAny(p, &.{
+        "ALTER ROUTINE",             "ALTER",               "CREATE ROUTINE",           "CREATE TABLESPACE",      "CREATE TEMPORARY TABLES", "CREATE USER",   "CREATE VIEW",         "CREATE ROLE",             "CREATE",
+        "DROP ROLE",                 "DROP",                "DELETE HISTORY",           "DELETE VERSIONING ROWS", "DELETE",                  "EVENT",         "EXECUTE",             "FILE",                    "GRANT OPTION",
+        "INDEX",                     "INSERT",              "LOCK TABLES",              "PROCESS",                "REFERENCES",              "RELOAD",        "REPLICATION CLIENT",  "REPLICATION SLAVE ADMIN", "REPLICATION SLAVE",
+        "REPLICATION REPLICA ADMIN", "REPLICATION REPLICA", "REPLICATION MASTER ADMIN", "SELECT",                 "SHOW DATABASES",          "SHOW VIEW",     "SHOW CREATE ROUTINE", "SHUTDOWN",                "SUPER",
+        "TRIGGER",                   "UPDATE",              "USAGE",                    "BINLOG ADMIN",           "BINLOG MONITOR",          "BINLOG REPLAY", "CONNECTION ADMIN",    "READ ONLY ADMIN",         "FEDERATED ADMIN",
+        "READ_ONLY ADMIN",           "SET USER",            "SLAVE MONITOR",            "REPLICA MONITOR",
+    })) try parseMysqlUser(p);
+    if (p.at(.lparen)) try parseGroup(p, parseColumnName);
+    skipHoles(p);
+}
+
+/// SET ROLE, SET PASSWORD and others that do not set a variable; false for a variable.
+fn parseMysqlSpecialSet(p: *Parser) Error!bool {
+    if (p.peek().kind != .operator and has(p, "ROLE")) {
+        if (hasAny(p, &.{ "DEFAULT", "NONE" })) return true;
+        if (!has(p, "ALL")) {
+            try parseList(p, parseMysqlUser);
+        } else if (has(p, "EXCEPT")) try parseList(p, parseMysqlUser);
+        return true;
+    }
+    if (has(p, "DEFAULT ROLE")) {
+        if (!hasAny(p, &.{ "NONE", "ALL" })) try parseList(p, parseMysqlUser);
+        // MySQL has TO, MariaDB an optional FOR.
+        if (hasAny(p, &.{ "TO", "FOR" })) try parseList(p, parseMysqlUser);
+        return true;
+    }
+    if (has(p, "RESOURCE GROUP")) {
+        try parseName(p);
+        if (has(p, "FOR")) try parseList(p, parseNumber);
+        return true;
+    }
+    if (has(p, "STATEMENT")) {
+        while (true) {
+            try p.expectName("a variable");
+            try p.parseDotted();
+            try p.expectOperator("=");
+            try parseMysqlSetting(p);
+            if (!p.skip(.comma)) break;
+        }
+        try need(p, "FOR");
+        try p.parseStatement();
+        return true;
+    }
+    if (!has(p, "PASSWORD")) return false;
+    if (has(p, "FOR")) try parseMysqlUser(p);
+    if (!has(p, "TO RANDOM")) {
+        try p.expectOperator("=");
+        try p.parseExpr();
+    }
+    if (has(p, "REPLACE")) try parseString(p);
+    _ = has(p, "RETAIN CURRENT PASSWORD");
+    return true;
+}
+
+/// The value of a variable
+fn parseMysqlSetting(p: *Parser) Error!void {
+    // These words are values on their own only: BINARY 'x' is an expression.
+    const next = p.peek();
+    const is_last = switch (next.kind) {
+        .comma, .semicolon, .end, .hole => true,
+        else => next.keyword == .FOR,
+    };
+    if (!is_last or !hasAny(p, &.{ "ON", "ALL", "BINARY", "DEFAULT", "ROW", "SYSTEM" })) try p.parseExpr();
 }
 
 /// `NAMES utf8mb4` and `CHARACTER SET utf8mb4`, which can be among variables.
@@ -1737,7 +2282,7 @@ fn parseMysqlNames(p: *Parser) Error!bool {
 }
 
 fn parseMysqlSet(p: *Parser) Error!void {
-    if (sees(p, "PASSWORD") or seesAny(p, &.{ "ROLE", "DEFAULT ROLE", "RESOURCE GROUP", "STATEMENT" })) return parseNamedOutline(p);
+    if (try parseMysqlSpecialSet(p)) return;
     const scopes: []const []const u8 = &.{ "GLOBAL", "SESSION", "LOCAL", "PERSIST", "PERSIST_ONLY" };
     while (true) {
         if (try parseMysqlNames(p)) {
@@ -1760,15 +2305,15 @@ fn parseMysqlSet(p: *Parser) Error!void {
         // A hole may hold the whole assignment.
         if (!is_hole or p.tok.kind == .operator) {
             if (!p.skipOperator("=") and !p.skipOperator(":=")) return p.fail("=");
-            // These words are values on their own only: BINARY 'x' is an expression.
-            const is_last = switch (p.peek().kind) {
-                .comma, .semicolon, .end, .hole => true,
-                else => false,
-            };
-            if (!is_last or !hasAny(p, &.{ "ON", "ALL", "BINARY", "DEFAULT", "ROW", "SYSTEM" })) try p.parseExpr();
+            try parseMysqlSetting(p);
         }
         if (!p.skip(.comma)) return skipHoles(p);
     }
+}
+
+/// How long MariaDB waits for a lock
+fn parseMysqlWait(p: *Parser) Error!void {
+    if (has(p, "WAIT")) try parseNumber(p) else _ = has(p, "NOWAIT");
 }
 
 fn parseMysqlChain(p: *Parser) Error!void {
@@ -1779,6 +2324,7 @@ fn parseMysqlChain(p: *Parser) Error!void {
 
 fn parseRenaming(p: *Parser) Error!void {
     try p.parseTableName();
+    if (p.dialect == .mysql) try parseMysqlWait(p);
     try need(p, "TO");
     try p.parseTableName();
 }
@@ -1787,6 +2333,8 @@ fn createMysql(p: *Parser) Error!void {
     skipHoles(p);
     if (has(p, "OR")) try need(p, "REPLACE");
     if (has(p, "TEMPORARY")) {
+        // Only MariaDB has sequences.
+        if (sees(p, "SEQUENCE")) return createMysqlSequence(p);
         try need(p, "TABLE");
         return createMysqlTable(p);
     }
@@ -1796,16 +2344,20 @@ fn createMysql(p: *Parser) Error!void {
     if (has(p, "INDEX")) {
         try parseIfNotExists(p);
         try p.expectName("an index name");
-        if (has(p, "USING")) try parseName(p);
+        if (hasAny(p, &.{ "USING", "TYPE" })) try parseName(p);
         try need(p, "ON");
         try p.parseTableName();
         try parseGroup(p, parseMysqlKeyPart);
         while (try parseMysqlIndexOption(p) or try parseMysqlAlgorithm(p)) {}
+        try parseMysqlWait(p);
         return;
     }
     if (is_special) {
         if (!has(p, "REFERENCE SYSTEM")) return p.fail("INDEX");
-        return parseNamedOutline(p);
+        try parseIfNotExists(p);
+        try parseNumber(p);
+        if (!seesAny(p, &.{ "NAME", "DEFINITION", "ORGANIZATION", "DESCRIPTION" }) and p.tok.kind != .hole) return p.fail("NAME or DEFINITION");
+        return p.parseOutline();
     }
     if (hasAny(p, &.{ "DATABASE", "SCHEMA" })) {
         try parseIfNotExists(p);
@@ -1820,6 +2372,8 @@ fn createMysql(p: *Parser) Error!void {
         try parseDottedName(p);
         try needAny(p, &.{ "BEFORE", "AFTER" }, "BEFORE or AFTER");
         try needAny(p, &.{ "INSERT", "UPDATE", "DELETE" }, "INSERT, UPDATE or DELETE");
+        // MariaDB
+        if (has(p, "OF")) try parseList(p, parseColumnName);
         try need(p, "ON");
         try p.parseTableName();
         try need(p, "FOR EACH ROW");
@@ -1828,31 +2382,127 @@ fn createMysql(p: *Parser) Error!void {
     }
     _ = has(p, "AGGREGATE");
     // Their bodies contain whole statements.
-    if (hasAny(p, &.{ "PROCEDURE", "FUNCTION" })) {
+    const is_function = has(p, "FUNCTION");
+    if (is_function or has(p, "PROCEDURE")) {
         try parseIfNotExists(p);
         try parseDottedName(p);
-        if (!p.at(.lparen) and !sees(p, "RETURNS")) return p.fail("(");
+        // CREATE FUNCTION f RETURNS STRING SONAME 'x'
+        if (!p.at(.lparen) and !(is_function and sees(p, "RETURNS"))) return p.fail("(");
+        if (p.skip(.lparen) and !p.skip(.rparen)) {
+            try parseList(p, parseMysqlParameter);
+            try p.expect(.rparen, ", or )");
+        }
+        return parseMysqlRoutineRest(p, is_function);
+    }
+    if (has(p, "EVENT")) {
+        try parseIfNotExists(p);
+        try parseDottedName(p);
+        try need(p, "ON SCHEDULE");
+        try parseMysqlSchedule(p);
+        while (try parseMysqlEventOption(p)) {}
+        try need(p, "DO");
+        if (atEnd(p)) return p.fail("a statement");
         return skipRest(p);
     }
-    if (hasAny(p, &.{ "EVENT", "PACKAGE" })) {
-        try parseIfNotExists(p);
+    if (has(p, "PACKAGE")) {
         _ = has(p, "BODY");
+        try parseIfNotExists(p);
         try parseDottedName(p);
         return skipRest(p);
     }
-    if (has(p, "SEQUENCE")) {
+    if (sees(p, "SEQUENCE")) return createMysqlSequence(p);
+    if (has(p, "USER")) {
         try parseIfNotExists(p);
-        try p.parseTableName();
-        return parseMysqlSequence(p);
+        try parseList(p, parseMysqlAccount);
+        return p.parseOutline();
     }
-    try needAny(p, &.{ "USER", "ROLE", "SERVER", "TABLESPACE", "UNDO TABLESPACE", "LOGFILE GROUP", "RESOURCE GROUP" }, expected_kind);
+    if (has(p, "ROLE")) {
+        try parseIfNotExists(p);
+        try parseList(p, parseMysqlUser);
+        if (has(p, "WITH")) {
+            try need(p, "ADMIN");
+            try parseMysqlUser(p);
+        }
+        return;
+    }
+    try needAny(p, &.{ "SERVER", "TABLESPACE", "UNDO TABLESPACE", "LOGFILE GROUP", "RESOURCE GROUP" }, expected_kind);
     return parseNamedOutline(p);
+}
+
+/// What a function returns, the characteristics of a routine, and its body
+fn parseMysqlRoutineRest(p: *Parser, is_function: bool) Error!void {
+    // RETURN is for the Oracle mode of MariaDB.
+    if (is_function and p.tok.kind != .hole and !has(p, "RETURN")) {
+        try need(p, "RETURNS");
+        if (!has(p, "STRING")) try parseMysqlRoutineType(p);
+        if (has(p, "SONAME")) return parseString(p);
+    }
+    while (true) {
+        if (has(p, "COMMENT")) {
+            try parseString(p);
+        } else if (has(p, "LANGUAGE")) {
+            if (!has(p, "SQL")) try parseName(p);
+        } else if (!hasAny(p, &.{
+            "DETERMINISTIC", "NOT DETERMINISTIC", "CONTAINS SQL", "NO SQL", "READS SQL DATA", "MODIFIES SQL DATA", "SQL SECURITY DEFINER", "SQL SECURITY INVOKER",
+        })) break;
+    }
+    // Also a label: `a`: BEGIN
+    if (p.tok.kind != .word and p.tok.kind != .hole and p.tok.kind != .lparen and p.tok.kind != .quoted) return p.fail("a statement");
+    return skipRest(p);
+}
+
+/// `IN a INT`, `a INT`, or `a IN INT` in the Oracle mode of MariaDB
+fn parseMysqlParameter(p: *Parser) Error!void {
+    if (p.tok.kind == .hole and atItemEnd(p)) return skipHoles(p);
+    _ = hasAny(p, &.{ "INOUT", "IN", "OUT" });
+    try p.expectName("the name of a parameter");
+    try parseMysqlRoutineType(p);
+    // MariaDB
+    if (has(p, "DEFAULT")) try p.parseExpr();
+    skipHoles(p);
+}
+
+/// A type, in MariaDB also TYPE OF t.a and ROW (a INT)
+fn parseMysqlRoutineType(p: *Parser) Error!void {
+    if (has(p, "TYPE OF") or has(p, "ROW TYPE OF")) return parseDottedName(p);
+    if (has(p, "ROW")) return p.parseBalanced();
+    // The type of a cursor
+    if (has(p, "SYS_REFCURSOR")) return;
+    try parseMysqlType(p);
+}
+
+/// AT time or EVERY n DAY, from after ON SCHEDULE
+fn parseMysqlSchedule(p: *Parser) Error!void {
+    if (p.tok.kind == .hole and p.peek().kind == .word and !seesAny(p, &.{ "AT", "EVERY" })) return skipHoles(p);
+    if (has(p, "AT")) return p.parseExpr();
+    try need(p, "EVERY");
+    try p.parseExpr();
+    try parseName(p);
+    for ([_][]const u8{ "STARTS", "ENDS" }) |word| if (has(p, word)) try p.parseExpr();
+}
+
+fn parseMysqlEventOption(p: *Parser) Error!bool {
+    if (has(p, "COMMENT")) {
+        try parseString(p);
+        return true;
+    }
+    return hasAny(p, &.{
+        "ON COMPLETION PRESERVE", "ON COMPLETION NOT PRESERVE", "ENABLE", "DISABLE ON SLAVE", "DISABLE ON REPLICA", "DISABLE",
+    });
+}
+
+/// Only MariaDB has sequences.
+fn createMysqlSequence(p: *Parser) Error!void {
+    try need(p, "SEQUENCE");
+    try parseIfNotExists(p);
+    try p.parseTableName();
+    return parseMysqlSequence(p);
 }
 
 /// The options of a sequence, which only MariaDB has.
 fn parseMysqlSequence(p: *Parser) Error!void {
     while (true) {
-        if (hasAny(p, &.{ "NO MINVALUE", "NOMINVALUE", "NO MAXVALUE", "NOMAXVALUE", "NO CACHE", "NOCACHE", "NO CYCLE", "NOCYCLE", "CYCLE" })) {
+        if (hasAny(p, &.{ "NO MINVALUE", "NOMINVALUE", "NO MAXVALUE", "NOMAXVALUE", "NOCACHE", "NO CYCLE", "NOCYCLE", "CYCLE" })) {
             // Nothing more.
         } else if (hasAny(p, &.{ "START", "INCREMENT", "MINVALUE", "MAXVALUE", "CACHE" })) {
             if (!hasAny(p, &.{ "WITH", "BY" })) _ = p.skipOperator("=");
@@ -1879,8 +2529,7 @@ fn parseMysqlViewOptions(p: *Parser) Error!void {
                 else => return p.fail("a user"),
             }
             if (p.skip(.lparen)) try p.expect(.rparen, ")");
-            // 'name'@'host'
-            if (p.tok.kind == .param) p.advance();
+            skipHost(p);
         } else if (has(p, "SQL")) {
             try need(p, "SECURITY");
             try needAny(p, &.{ "DEFINER", "INVOKER" }, "DEFINER or INVOKER");
@@ -1937,7 +2586,7 @@ fn createMysqlTable(p: *Parser) Error!void {
     try parseMysqlPartitioning(p);
     _ = hasAny(p, &.{ "IGNORE", "REPLACE" });
     if (has(p, "AS") or p.at(.lparen) or seesAny(p, &.{ "SELECT", "WITH", "VALUES", "TABLE" })) {
-        if (p.at(.end)) return p.fail("a query");
+        if (p.at(.end) and p.tok.kind != .hole) return p.fail("a query");
         return p.parseQuery();
     }
     if (!has_columns) return p.fail("( and the columns, LIKE or a query");
@@ -2267,7 +2916,7 @@ fn alterMysql(p: *Parser) Error!void {
         try parseIfExists(p);
         try p.parseTableName();
         // MariaDB
-        if (has(p, "WAIT")) try parseNumber(p) else _ = has(p, "NOWAIT");
+        try parseMysqlWait(p);
         if (atEnd(p)) return skipHoles(p);
         if (!seesAny(p, &.{ "PARTITION BY", "REMOVE PARTITIONING" })) try parseList(p, alterMysqlTable);
         try parseMysqlPartitioning(p);
@@ -2282,13 +2931,30 @@ fn alterMysql(p: *Parser) Error!void {
     }
     try parseMysqlViewOptions(p);
     if (has(p, "VIEW")) return createMysqlView(p);
-    if (has(p, "EVENT")) return skipRest(p);
+    if (has(p, "EVENT")) {
+        try parseDottedName(p);
+        if (p.tok.kind == .hole) return skipRest(p);
+        const start = p.tok.start;
+        if (has(p, "ON SCHEDULE")) try parseMysqlSchedule(p);
+        while (try parseMysqlEventOption(p)) {}
+        if (has(p, "RENAME TO")) try parseDottedName(p);
+        while (try parseMysqlEventOption(p)) {}
+        if (has(p, "DO")) return skipRest(p);
+        if (p.tok.start == start) return p.fail("ON SCHEDULE, RENAME TO, ENABLE, DISABLE or DO");
+        return;
+    }
     if (has(p, "SEQUENCE")) {
         try parseIfExists(p);
         try p.parseTableName();
+        if (p.at(.end)) return p.fail("RESTART, INCREMENT or another option");
         return parseMysqlSequence(p);
     }
-    try needAny(p, &.{ "USER", "ROLE", "SERVER", "TABLESPACE", "UNDO TABLESPACE", "LOGFILE GROUP", "RESOURCE GROUP", "PROCEDURE", "FUNCTION", "INSTANCE" }, "TABLE or another kind of object");
+    if (has(p, "USER")) {
+        try parseIfExists(p);
+        try parseList(p, parseMysqlAccount);
+        return p.parseOutline();
+    }
+    try needAny(p, &.{ "SERVER", "TABLESPACE", "UNDO TABLESPACE", "LOGFILE GROUP", "RESOURCE GROUP", "PROCEDURE", "FUNCTION", "INSTANCE" }, "TABLE or another kind of object");
     return parseNamedOutline(p);
 }
 
@@ -2328,7 +2994,7 @@ fn alterMysqlTable(p: *Parser) Error!void {
         try parseIfExists(p);
         return parseList(p, parseName);
     }
-    if (has(p, "DROP SYSTEM VERSIONING")) return;
+    if (hasAny(p, &.{ "DROP SYSTEM VERSIONING", "DROP PERIOD FOR SYSTEM_TIME" })) return;
     if (has(p, "DROP")) {
         const is_other = hasAny(p, &.{ "INDEX", "KEY", "CONSTRAINT", "CHECK", "FOREIGN KEY" });
         if (!is_other) _ = has(p, "COLUMN");
@@ -2364,6 +3030,17 @@ fn alterMysqlTable(p: *Parser) Error!void {
         }
         if (!hasAny(p, &.{ "TO", "AS" })) _ = p.skipOperator("=");
         return p.parseTableName();
+    }
+    if (has(p, "CONVERT PARTITION")) {
+        // This and the next are from MariaDB.
+        try parseName(p);
+        try need(p, "TO TABLE");
+        return p.parseTableName();
+    }
+    if (has(p, "CONVERT TABLE")) {
+        try p.parseTableName();
+        try need(p, "TO");
+        return parseMysqlPartition(p);
     }
     if (has(p, "CONVERT")) {
         try need(p, "TO");
@@ -2428,7 +3105,7 @@ fn parseMysqlPosition(p: *Parser) Error!void {
 fn dropMysql(p: *Parser) Error!void {
     skipHoles(p);
     if (has(p, "TEMPORARY")) {
-        if (!sees(p, "TABLE") and !sees(p, "TABLES")) return p.fail("TABLE");
+        if (!seesAny(p, &.{ "TABLE", "TABLES", "SEQUENCE" })) return p.fail("TABLE");
     }
     if (hasAny(p, &.{ "TABLES", "TABLE", "VIEW", "SEQUENCE" })) {
         try parseIfExists(p);
@@ -2441,14 +3118,22 @@ fn dropMysql(p: *Parser) Error!void {
         try need(p, "ON");
         try p.parseTableName();
         while (try parseMysqlAlgorithm(p)) {}
-        return;
+        return parseMysqlWait(p);
     }
     if (has(p, "PREPARE")) return parseName(p);
     if (hasAny(p, &.{ "DATABASE", "SCHEMA", "TRIGGER", "PROCEDURE", "FUNCTION", "EVENT", "PACKAGE BODY", "PACKAGE", "RESOURCE GROUP" })) {
         try parseIfExists(p);
         return p.parseTableName();
     }
-    try needAny(p, &.{ "USER", "ROLE", "SERVER", "TABLESPACE", "UNDO TABLESPACE", "LOGFILE GROUP", "SPATIAL REFERENCE SYSTEM" }, expected_kind);
+    if (hasAny(p, &.{ "USER", "ROLE" })) {
+        try parseIfExists(p);
+        return parseList(p, parseMysqlUser);
+    }
+    if (has(p, "SPATIAL REFERENCE SYSTEM")) {
+        try parseIfExists(p);
+        return parseNumber(p);
+    }
+    try needAny(p, &.{ "SERVER", "TABLESPACE", "UNDO TABLESPACE", "LOGFILE GROUP" }, expected_kind);
     return parseNamedOutline(p);
 }
 
@@ -2468,6 +3153,7 @@ fn parseClickHouse(p: *Parser) Error!void {
 fn parseClickHouseOne(p: *Parser) Error!void {
     if (has(p, "CREATE")) return createClickHouse(p);
     if (has(p, "REPLACE")) {
+        if (has(p, "DICTIONARY")) return createClickHouseDictionary(p);
         _ = has(p, "TEMPORARY");
         try need(p, "TABLE");
         return createClickHouseTable(p);
@@ -2476,6 +3162,12 @@ fn parseClickHouseOne(p: *Parser) Error!void {
         skipHoles(p);
         _ = has(p, "TEMPORARY");
         if (has(p, "TABLE")) return alterClickHouse(p);
+        if (hasAny(p, clickhouse_access_kinds)) return parseAccess(p, true);
+        if (hasAny(p, &.{ "ROW POLICY", "POLICY" })) {
+            try parseIfExists(p);
+            try parsePolicyNames(p);
+            return p.parseOutline();
+        }
         try needAny(p, clickhouse_kinds, "TABLE or another kind of object");
         return parseNamedOutline(p);
     }
@@ -2494,6 +3186,20 @@ fn parseClickHouseOne(p: *Parser) Error!void {
             while (hasAny(p, &.{ "SYNC", "NO DELAY", "PERMANENTLY" })) {}
             return;
         }
+        if (hasAny(p, clickhouse_access_kinds)) {
+            try parseIfExists(p);
+            try parseList(p, parseAccessName);
+            try parseCluster(p);
+            if (has(p, "FROM")) try parseAnyName(p);
+            return;
+        }
+        if (hasAny(p, &.{ "ROW POLICY", "POLICY" })) {
+            try parseIfExists(p);
+            try parsePolicyNames(p);
+            try parseCluster(p);
+            if (has(p, "FROM")) try parseAnyName(p);
+            return;
+        }
         try needAny(p, clickhouse_kinds, expected_kind);
         return parseNamedOutline(p);
     }
@@ -2503,11 +3209,95 @@ fn parseClickHouseOne(p: *Parser) Error!void {
         try parseList(p, parseAnyRenaming);
         return parseCluster(p);
     }
+    if (sees(p, "GRANT") or sees(p, "REVOKE")) return parseClickHouseGrant(p);
     return parseOther(p, &.{
-        "ATTACH", "BACKUP", "BEGIN",    "CHECK",   "COMMIT", "DESC",     "DESCRIBE", "DETACH", "EXCHANGE", "EXECUTE", "EXISTS",   "GRANT",
-        "KILL",   "MOVE",   "OPTIMIZE", "RESTORE", "REVOKE", "ROLLBACK", "SET",      "SHOW",   "START",    "SYSTEM",  "TRUNCATE", "UNDROP",
+        "ATTACH", "BACKUP", "BEGIN",    "CHECK",   "COMMIT",   "DESC", "DESCRIBE", "DETACH", "EXCHANGE", "EXECUTE",  "EXISTS",
+        "KILL",   "MOVE",   "OPTIMIZE", "RESTORE", "ROLLBACK", "SET",  "SHOW",     "START",  "SYSTEM",   "TRUNCATE", "UNDROP",
         "USE",    "WATCH",
     });
+}
+
+/// The name of a user, role or profile
+fn parseAccessName(p: *Parser) Error!void {
+    if (p.tok.kind == .string) p.advance() else if (p.tok.kind == .lbrace) try p.parseBalanced() else try parseAnyName(p);
+    // name@'host'
+    if (p.tok.kind == .param) p.advance();
+}
+
+/// p, q ON t, u
+fn parsePolicyNames(p: *Parser) Error!void {
+    var has_table = false;
+    while (true) {
+        try parseClickHouseTarget(p);
+        // p ON CLUSTER c ON t
+        if (sees(p, "ON CLUSTER")) try parseCluster(p);
+        if (has(p, "ON")) {
+            has_table = true;
+            try parseClickHouseTarget(p);
+        }
+        if (!p.skip(.comma)) break;
+    }
+    if (!has_table) return p.fail("ON");
+}
+
+const clickhouse_access_kinds: []const []const u8 = &.{ "USER", "ROLE", "QUOTA", "SETTINGS PROFILE", "PROFILE" };
+
+/// CREATE and ALTER of users, roles and the like: their names, and then
+/// options of which only the first word is checked
+fn parseAccess(p: *Parser, alters: bool) Error!void {
+    if (alters) try parseIfExists(p) else if (!has(p, "OR REPLACE")) try parseIfNotExists(p);
+    try parseList(p, parseAccessName);
+    if (sees(p, "ON CLUSTER")) try parseCluster(p);
+    if (alters and has(p, "RENAME TO")) try parseAccessName(p);
+    if (p.tok.kind != .hole and !atEnd(p) and !seesAny(p, &.{
+        "NOT IDENTIFIED", "IDENTIFIED", "HOST",   "VALID UNTIL", "DEFAULT",    "GRANTEES", "SETTINGS", "IN", "KEYED BY", "KEY BY", "NOT KEYED", "FOR", "TO",
+        "ADD",            "DROP",       "MODIFY", "RESET",       "ON CLUSTER",
+    })) return p.fail("IDENTIFIED, SETTINGS or another option");
+    try p.parseOutline();
+}
+
+fn parseClickHouseGrant(p: *Parser) Error!void {
+    const grants = has(p, "GRANT");
+    if (!grants) try need(p, "REVOKE");
+    if (sees(p, "ON CLUSTER")) try parseCluster(p);
+    if (!grants) _ = hasAny(p, &.{ "GRANT OPTION FOR", "ADMIN OPTION FOR" });
+    try parseList(p, parseClickHousePrivilege);
+    try need(p, if (grants) "TO" else "FROM");
+    if (!grants and has(p, "ALL")) {
+        if (has(p, "EXCEPT")) try parseList(p, parseAccessName);
+    } else try parseList(p, parseAccessName);
+    while (grants and has(p, "WITH")) try needAny(p, &.{ "GRANT OPTION", "ADMIN OPTION", "REPLACE OPTION" }, "GRANT OPTION, ADMIN OPTION or REPLACE OPTION");
+}
+
+/// A role, or a privilege of several words: SELECT (a, b) ON d.*
+fn parseClickHousePrivilege(p: *Parser) Error!void {
+    if (p.tok.kind != .word) return parseAccessNameAndHoles(p);
+    while (p.tok.kind == .word and !seesAny(p, &.{ "ON", "TO", "FROM" })) p.advance();
+    if (p.at(.lparen)) try parseGroup(p, parsePrivilegeColumn);
+    if (has(p, "ON")) try parseClickHouseTarget(p);
+}
+
+fn parseAccessNameAndHoles(p: *Parser) Error!void {
+    try parseAccessName(p);
+    skipHoles(p);
+    if (has(p, "ON")) try parseClickHouseTarget(p);
+}
+
+/// The column of a privilege, or for CURRENT GRANTS a whole privilege
+fn parsePrivilegeColumn(p: *Parser) Error!void {
+    while (!atItemEnd(p) and !sees(p, "ON")) try p.parseBalanced();
+    if (has(p, "ON")) try parseClickHouseTarget(p);
+}
+
+/// A table, `d.*`, `*.*` or a prefix: d.a*
+fn parseClickHouseTarget(p: *Parser) Error!void {
+    while (true) {
+        if (!p.skipOperator("*")) {
+            if (p.tok.kind == .lbrace) try p.parseBalanced() else try parseAnyName(p);
+            _ = p.skipOperator("*");
+        }
+        if (!p.skip(.dot)) return;
+    }
 }
 
 /// ClickHouse takes any word as a name, also JOIN and ORDER.
@@ -2516,8 +3306,7 @@ fn parseAnyName(p: *Parser) Error!void {
 }
 
 fn parseAnyTable(p: *Parser) Error!void {
-    if (p.tok.kind == .lbrace) return p.parseBalanced();
-    if (p.tok.kind == .word) p.advance() else try p.expectName("a table name");
+    if (p.tok.kind == .lbrace) try p.parseBalanced() else if (p.tok.kind == .word) p.advance() else try p.expectName("a table name");
     while (p.skip(.dot)) {
         if (p.tok.kind == .lbrace) try p.parseBalanced() else if (p.tok.kind == .number) p.advance() else try parseAnyName(p);
     }
@@ -2551,9 +3340,11 @@ fn createClickHouse(p: *Parser) Error!void {
     if (has(p, "TABLE")) return createClickHouseTable(p);
     if (has(p, "MATERIALIZED")) {
         try need(p, "VIEW");
-        return createClickHouseView(p);
+        return createClickHouseView(p, true);
     }
-    if (hasAny(p, &.{ "VIEW", "LIVE VIEW", "WINDOW VIEW" })) return createClickHouseView(p);
+    if (hasAny(p, &.{ "LIVE VIEW", "WINDOW VIEW" })) return createClickHouseView(p, true);
+    if (has(p, "VIEW")) return createClickHouseView(p, false);
+    if (has(p, "DICTIONARY")) return createClickHouseDictionary(p);
     if (has(p, "FUNCTION")) {
         try parseIfNotExists(p);
         try parseAnyName(p);
@@ -2573,6 +3364,15 @@ fn createClickHouse(p: *Parser) Error!void {
         try parseAnyName(p);
         try need(p, "ON");
         try parseAnyTable(p);
+        try parseClickHouseKey(p);
+        if (has(p, "TYPE")) try p.parseType();
+        if (has(p, "GRANULARITY")) try parseNumber(p);
+        return;
+    }
+    if (hasAny(p, clickhouse_access_kinds)) return parseAccess(p, false);
+    if (hasAny(p, &.{ "ROW POLICY", "POLICY" })) {
+        if (!has(p, "OR REPLACE")) try parseIfNotExists(p);
+        try parsePolicyNames(p);
         return p.parseOutline();
     }
     try needAny(p, clickhouse_kinds, expected_kind);
@@ -2608,26 +3408,35 @@ fn parseClickHouseViewColumns(p: *Parser) Error!void {
     try parseClickHouseColumns(p);
 }
 
-fn createClickHouseView(p: *Parser) Error!void {
+/// A view that stores its rows, or reads them from a stream, takes more clauses.
+fn createClickHouseView(p: *Parser, stores: bool) Error!void {
     try parseIfNotExists(p);
     try parseAnyTable(p);
     if (has(p, "UUID")) try parseString(p);
     try parseCluster(p);
     if (p.at(.lparen)) try parseClickHouseViewColumns(p);
     while (!sees(p, "AS")) {
-        if (has(p, "TO")) {
+        if (stores and has(p, "TO")) {
             try parseAnyTable(p);
             if (p.at(.lparen)) try parseClickHouseViewColumns(p);
-        } else if (hasAny(p, &.{ "POPULATE", "EMPTY" })) {
+        } else if (stores and hasAny(p, &.{ "POPULATE", "EMPTY", "APPEND" })) {
             // Nothing more.
-        } else if (try parseClickHouseClause(p)) {
+        } else if (!stores and has(p, "COMMENT")) {
+            try parseString(p);
+        } else if (stores and try parseClickHouseClause(p)) {
             // Nothing more.
-        } else if (seesAny(p, &.{ "REFRESH", "DEFINER", "SQL SECURITY", "WITH", "INNER", "WATERMARK" })) {
+        } else if (stores and has(p, "REFRESH")) {
+            try needAny(p, &.{ "EVERY", "AFTER" }, "EVERY or AFTER");
+            try parseNumber(p);
+            while (!atEnd(p) and !atClickHouseClause(p) and !seesAny(p, &.{ "TO", "AS", "EMPTY", "POPULATE" })) try p.parseBalanced();
+        } else if (seesAny(p, if (stores) &.{ "DEFINER", "SQL SECURITY", "WITH", "INNER", "WATERMARK", "ALLOWED_LATENESS" } else &.{ "DEFINER", "SQL SECURITY" })) {
             // The rest of these ends where another clause starts.
             p.advance();
             while (!atEnd(p) and !atClickHouseClause(p) and !seesAny(p, &.{ "TO", "AS", "EMPTY", "POPULATE" })) try p.parseBalanced();
-        } else if (p.at(.lparen)) {
+        } else if (stores and p.at(.lparen)) {
             try parseClickHouseViewColumns(p);
+        } else if (p.tok.kind == .hole and !atEnd(p)) {
+            p.advance();
         } else if (atEnd(p) and p.tok.kind == .hole) {
             return;
         } else return p.fail("AS and a query");
@@ -2647,6 +3456,77 @@ fn parseClickHouseColumns(p: *Parser) Error!void {
     try p.expect(.rparen, "a column property, a comma or )");
 }
 
+/// CREATE DICTIONARY, from after DICTIONARY
+fn createClickHouseDictionary(p: *Parser) Error!void {
+    try parseIfNotExists(p);
+    try parseAnyTable(p);
+    if (has(p, "UUID")) try parseString(p);
+    try parseCluster(p);
+    if (p.tok.kind == .hole and atEnd(p)) return;
+    if (p.skip(.lparen)) {
+        while (true) {
+            try parseDictionaryAttribute(p);
+            if (!p.skip(.comma) or p.at(.rparen)) break;
+        }
+        try p.expect(.rparen, "an attribute property, a comma or )");
+    }
+    while (true) {
+        if (has(p, "PRIMARY KEY")) {
+            try p.parseExpr();
+            while (p.skip(.comma)) try p.parseExpr();
+        } else if (hasAny(p, &.{ "SOURCE", "LAYOUT" })) {
+            // SOURCE(FILE(path 'x')), LAYOUT(FLAT())
+            try p.expect(.lparen, "(");
+            try parseAnyName(p);
+            if (p.at(.lparen)) try p.parseBalanced();
+            try p.expect(.rparen, ")");
+        } else if (has(p, "LIFETIME")) {
+            try p.expect(.lparen, "(");
+            while (hasAny(p, &.{ "MIN", "MAX" })) {
+                if (p.tok.kind == .number and p.peek().kind != .rparen) p.advance();
+            }
+            try parseNumber(p);
+            try p.expect(.rparen, ")");
+        } else if (has(p, "RANGE")) {
+            try p.expect(.lparen, "(");
+            while (hasAny(p, &.{ "MIN", "MAX" })) try parseAnyName(p);
+            try p.expect(.rparen, ")");
+        } else if (has(p, "SETTINGS")) {
+            try p.expect(.lparen, "(");
+            try p.parseSettings();
+            try p.expect(.rparen, ")");
+        } else if (has(p, "COMMENT")) {
+            try parseString(p);
+        } else return skipHoles(p);
+    }
+}
+
+fn parseDictionaryAttribute(p: *Parser) Error!void {
+    if (p.tok.kind == .hole and atItemEnd(p)) return skipHoles(p);
+    try parseAnyName(p);
+    try p.parseType();
+    while (true) {
+        if (hasAny(p, &.{ "DEFAULT", "EXPRESSION" })) {
+            try p.parseExpr();
+        } else if (!hasAny(p, &.{ "IS_OBJECT_ID", "HIERARCHICAL", "INJECTIVE", "BIDIRECTIONAL" })) return skipHoles(p);
+    }
+}
+
+/// The query of a projection: (SELECT a ORDER BY b)
+fn parseProjection(p: *Parser) Error!void {
+    try parseAnyName(p);
+    // PROJECTION p INDEX a TYPE basic
+    if (has(p, "INDEX")) {
+        try p.parseExpr();
+        try need(p, "TYPE");
+        return p.parseType();
+    }
+    try p.expect(.lparen, "(");
+    try p.parseQuery();
+    try p.expect(.rparen, ")");
+    if (has(p, "WITH SETTINGS")) try p.parseBalanced();
+}
+
 /// A column, index, projection or constraint.
 fn parseClickHouseElement(p: *Parser) Error!void {
     const next = p.peek().kind;
@@ -2660,10 +3540,7 @@ fn parseClickHouseElement(p: *Parser) Error!void {
     }
     if (is_element and has(p, "INDEX")) return parseClickHouseIndex(p);
     if (is_element and has(p, "CONSTRAINT")) return parseClickHouseConstraint(p);
-    if (is_element and has(p, "PROJECTION")) {
-        try parseAnyName(p);
-        return p.parseBalanced();
-    }
+    if (is_element and has(p, "PROJECTION")) return parseProjection(p);
     try parseClickHouseColumn(p);
 }
 
@@ -2761,7 +3638,35 @@ fn parseTtl(p: *Parser) Error!void {
 }
 
 fn parseTtlAction(p: *Parser) Error!void {
-    while (!atItemEnd(p) and !atClickHouseClause(p) and !seesAny(p, &.{ "AS", "POPULATE", "EMPTY" })) try p.parseBalanced();
+    if (has(p, "TO")) {
+        try needAny(p, &.{ "DISK", "VOLUME" }, "DISK or VOLUME");
+        try parseIfExists(p);
+        try parseString(p);
+    } else if (has(p, "RECOMPRESS")) {
+        try need(p, "CODEC");
+        try p.parseParens();
+    } else if (has(p, "GROUP BY")) {
+        while (true) {
+            try p.parseExpr();
+            if (!atListComma(p)) break;
+            p.advance();
+        }
+        if (has(p, "SET")) while (true) {
+            try p.parsePrimary();
+            try p.expectOperator("=");
+            try p.parseExpr();
+            // The comma may also be before another time.
+            if (!atListComma(p) or p.after(p.peek()).kind != .operator or p.sql[p.after(p.peek()).start] != '=') break;
+            p.advance();
+        };
+    } else _ = has(p, "DELETE");
+    if (has(p, "WHERE")) try p.parseExpr();
+    skipHoles(p);
+}
+
+/// Whether a comma follows that is not before another change of ALTER TABLE.
+fn atListComma(p: *Parser) bool {
+    return p.at(.comma) and !startsClickHouseChange(p, p.peek());
 }
 
 /// From after ALTER TABLE.
@@ -2826,8 +3731,7 @@ fn alterClickHouseTable(p: *Parser) Error!void {
     }
     if (has(p, "ADD PROJECTION")) {
         try parseIfNotExists(p);
-        try parseAnyName(p);
-        try p.parseBalanced();
+        try parseProjection(p);
         return parseClickHousePosition(p);
     }
     if (hasAny(p, &.{
@@ -2862,6 +3766,7 @@ fn alterClickHouseTable(p: *Parser) Error!void {
         try parseIfExists(p);
         try parseList(p, parseAnyName);
         if (has(p, "TYPE")) try parseList(p, Parser.parseType);
+        if (has(p, "IN PARTITION")) try p.parsePartition();
         return;
     }
     if (has(p, "MODIFY ORDER BY")) return parseClickHouseKey(p);
@@ -2893,12 +3798,62 @@ fn alterClickHouseTable(p: *Parser) Error!void {
         try need(p, "WHERE");
         return p.parseExpr();
     }
-    // Partitions and the like
-    try needAny(p, &.{
-        "DROP",   "DETACH", "ATTACH", "REPLACE", "FREEZE", "UNFREEZE", "FETCH", "MOVE", "MATERIALIZE", "APPLY", "FORGET", "REWRITE",
-        "MODIFY",
-    }, "ADD, DROP, MODIFY, RENAME or another change");
+    return alterClickHousePartition(p) catch |err| {
+        if (!nearHole(p)) return err;
+        while (!atItemEnd(p)) try p.parseBalanced();
+    };
+}
+
+/// The changes of ALTER TABLE that are about whole partitions
+fn alterClickHousePartition(p: *Parser) Error!void {
+    if (hasAny(p, &.{ "MATERIALIZE TTL", "APPLY DELETED MASK", "APPLY PATCHES", "REWRITE PARTS" })) {
+        if (has(p, "IN PARTITION")) try p.parsePartition();
+        return;
+    }
+    if (hasAny(p, &.{ "DROP DETACHED", "DROP", "DETACH", "FORGET" })) return parsePartitionOrPart(p);
+    if (has(p, "ATTACH")) {
+        try parsePartitionOrPart(p);
+        if (has(p, "FROM")) try parseAnyTable(p);
+        return;
+    }
+    if (has(p, "REPLACE")) {
+        try parsePartitionOrPart(p);
+        try need(p, "FROM");
+        return parseAnyTable(p);
+    }
+    if (has(p, "FETCH")) {
+        try parsePartitionOrPart(p);
+        try need(p, "FROM");
+        return parseString(p);
+    }
+    if (has(p, "MOVE")) {
+        try parsePartitionOrPart(p);
+        try need(p, "TO");
+        if (has(p, "TABLE")) return parseAnyTable(p);
+        try needAny(p, &.{ "DISK", "VOLUME", "SHARD" }, "DISK, VOLUME or TABLE");
+        return parseString(p);
+    }
+    const unfreezes = has(p, "UNFREEZE");
+    if (unfreezes or has(p, "FREEZE")) {
+        if (has(p, "PARTITION")) try p.parsePartition();
+        if (has(p, "WITH")) {
+            try need(p, "NAME");
+            try parseString(p);
+        } else if (unfreezes) return p.fail("WITH NAME");
+        return;
+    }
+    // Of views and databases
+    if (!has(p, "MODIFY") or !seesAny(p, &.{ "REFRESH", "DEFINER", "SQL SECURITY" })) {
+        return p.fail("ADD, DROP, MODIFY, RENAME or another change");
+    }
     while (!atItemEnd(p)) try p.parseBalanced();
+}
+
+/// PARTITION value, PARTITION ID 'x', PARTITION ALL or PART 'x'
+fn parsePartitionOrPart(p: *Parser) Error!void {
+    if (has(p, "PART")) return parseString(p);
+    if (!has(p, "PARTITION")) return p.fail("COLUMN, PARTITION or another part of a table");
+    try p.parsePartition();
 }
 
 /// Whether a change such as DROP COLUMN starts at `first`, perhaps in parentheses.
@@ -3162,6 +4117,584 @@ test "definitions of ClickHouse" {
     });
 }
 
+test "rarer statements of Postgres" {
+    try expectValid(&.{.postgres}, &.{
+        "GRANT SELECT, INSERT (a, b), UPDATE ON t TO alice, GROUP bob WITH GRANT OPTION",
+        "GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA s TO PUBLIC",
+        "GRANT admin TO alice, CURRENT_USER WITH ADMIN OPTION GRANTED BY bob",
+        "GRANT admin TO alice WITH INHERIT TRUE, SET FALSE",
+        "GRANT USAGE ON SCHEMA s TO alice GRANTED BY CURRENT_USER",
+        "GRANT EXECUTE ON FUNCTION f(int, text) TO alice",
+        "REVOKE GRANT OPTION FOR SELECT ON t FROM alice CASCADE",
+        "REVOKE ALL ON t FROM alice, bob GRANTED BY carol RESTRICT",
+        "REVOKE ADMIN OPTION FOR admin FROM alice",
+        "REINDEX (VERBOSE) TABLE CONCURRENTLY s.t",
+        "REINDEX INDEX i",
+        "REINDEX SCHEMA s",
+        "REINDEX DATABASE",
+        "REINDEX SYSTEM CONCURRENTLY d",
+        "VACUUM FULL FREEZE VERBOSE ANALYZE t (a, b), u",
+        "VACUUM (ANALYZE, PARALLEL 2) ONLY t",
+        "VACUUM",
+        "ANALYZE VERBOSE t",
+        "ANALYZE",
+        "SHOW TIME ZONE",
+        "SHOW ALL",
+        "SHOW search_path",
+        "RESET SESSION AUTHORIZATION",
+        "RESET a.b",
+        "CREATE UNLOGGED SEQUENCE s",
+        "CREATE UNLOGGED MATERIALIZED VIEW v AS SELECT 1",
+        "CREATE OR REPLACE TRUSTED LANGUAGE l HANDLER h",
+        "CREATE OR REPLACE AGGREGATE a (int) (SFUNC = f, STYPE = int)",
+        "CREATE OR REPLACE TRANSFORM FOR int LANGUAGE l (FROM SQL WITH FUNCTION f(internal), TO SQL WITH FUNCTION g(internal))",
+        "CREATE EXTENSION e WITH SCHEMA s VERSION v CASCADE",
+        "CREATE EXTENSION e VERSION '1.0'",
+        "CREATE ROLE r VALID UNTIL '2020-01-01' SYSID 5 IN ROLE a, b ADMIN c",
+        "CREATE GROUP g USER a, b",
+        "CREATE FOREIGN TABLE t (a int OPTIONS (column_name 'x') NOT NULL) SERVER s OPTIONS (schema_name 'y', table_name 'z')",
+        "CREATE TABLE t (a text STORAGE EXTERNAL COMPRESSION lz4)",
+        "CREATE TABLE p PARTITION OF t (a WITH OPTIONS NOT NULL DEFAULT 1, b UNIQUE, PRIMARY KEY (a)) FOR VALUES WITH (MODULUS 4, REMAINDER 1)",
+        "CREATE TABLE t OF s.ty (a WITH OPTIONS PRIMARY KEY, CHECK (b > 1))",
+        "CREATE TABLE t AS EXECUTE q (1, 'x') WITH NO DATA",
+        "CREATE TABLE t (a int REFERENCES u (b) MATCH FULL ON DELETE SET NULL)",
+        "CREATE TABLE t (a int, FOREIGN KEY (a, b) REFERENCES u MATCH SIMPLE ON DELETE SET DEFAULT (a) NOT VALID)",
+        "CREATE TABLE t (a int, CONSTRAINT c UNIQUE (a) NOT DEFERRABLE INITIALLY IMMEDIATE)",
+        "CREATE TABLE t (a int, NOT NULL a NO INHERIT)",
+        "CREATE TABLE t (a int, CONSTRAINT c NOT NULL a)",
+        "CREATE TABLE t (a int) INHERITS (b, c) USING heap WITHOUT OIDS ON COMMIT PRESERVE ROWS",
+        "CREATE TABLE t (a int GENERATED ALWAYS AS (b + 1) VIRTUAL)",
+        "CREATE TRIGGER g AFTER UPDATE ON t REFERENCING OLD TABLE AS o NEW TABLE n FOR EACH STATEMENT EXECUTE PROCEDURE f()",
+        "CREATE CONSTRAINT TRIGGER g AFTER INSERT ON t FROM u DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION f()",
+        "CREATE TRIGGER g INSTEAD OF INSERT OR DELETE OR TRUNCATE ON v FOR EACH ROW EXECUTE FUNCTION f(1, a)",
+        "CREATE RULE r AS ON INSERT TO t WHERE a > 1 DO ALSO NOTIFY x",
+        "CREATE RULE r AS ON INSERT TO t DO INSTEAD NOTHING",
+        "CREATE FUNCTION f(a int = 1, OUT b text, INOUT c s.t.a%TYPE) LANGUAGE sql COST 5 ROWS 10 AS 'a', 'b'",
+        "CREATE FUNCTION f() RETURNS SETOF int LANGUAGE sql WINDOW IMMUTABLE STRICT SECURITY DEFINER LEAKPROOF TRANSFORM FOR TYPE int, FOR TYPE text SUPPORT g RETURN 1 + 1",
+        "CREATE PROCEDURE p(IN a int) LANGUAGE sql AS $$SELECT 1$$",
+        "ALTER TABLE ALL IN TABLESPACE a OWNED BY b, c SET TABLESPACE d NOWAIT",
+        "ALTER TYPE t ADD ATTRIBUTE a int COLLATE \"C\" CASCADE, DROP ATTRIBUTE IF EXISTS b RESTRICT, ALTER ATTRIBUTE c SET DATA TYPE text COLLATE \"C\" CASCADE",
+        "ALTER TYPE t OWNER TO CURRENT_USER",
+        "ALTER TYPE t SET (RECEIVE = f, STORAGE = plain)",
+        "ALTER TYPE t RENAME ATTRIBUTE a TO b CASCADE",
+        "ALTER TYPE t SET SCHEMA s",
+        "ALTER POLICY p ON t RENAME TO q",
+        "ALTER POLICY p ON t TO alice, PUBLIC USING (a > 1) WITH CHECK (b)",
+        "ALTER ROLE ALL IN DATABASE d SET a.b = 1, 'x'",
+        "ALTER ROLE r RESET ALL",
+        "ALTER USER r RENAME TO s",
+        "ALTER GROUP g ADD USER a, b",
+        "ALTER GROUP g DROP USER a",
+        "ALTER ROLE r WITH NOLOGIN CONNECTION LIMIT -1",
+        "ALTER ROLE r SET search_path FROM CURRENT",
+        "ALTER DATABASE d RENAME TO e",
+        "ALTER DATABASE d SET TABLESPACE x",
+        "ALTER DATABASE d OWNER TO SESSION_USER",
+        "ALTER DATABASE d REFRESH COLLATION VERSION",
+        "ALTER DATABASE d SET TIME ZONE 'UTC'",
+        "ALTER DATABASE d WITH CONNECTION LIMIT 5 IS_TEMPLATE true ALLOW_CONNECTIONS = false",
+        "ALTER SYSTEM SET a = 1",
+        "ALTER SYSTEM RESET ALL",
+        "ALTER VIEW v RENAME COLUMN a TO b",
+        "ALTER VIEW v SET (security_barrier = true)",
+        "ALTER VIEW v ALTER COLUMN a SET DEFAULT 1",
+        "ALTER TABLE t ALTER CONSTRAINT c DEFERRABLE INITIALLY DEFERRED",
+        "ALTER TABLE t ALTER CONSTRAINT c NO INHERIT",
+        "ALTER TABLE t ALTER CONSTRAINT c NOT ENFORCED",
+        "ALTER TABLE t SET (fillfactor = 70, toast.autovacuum_enabled = false), RESET (fillfactor)",
+        "ALTER TABLE t SET TABLESPACE x",
+        "ALTER TABLE t SET ACCESS METHOD DEFAULT",
+        "ALTER TABLE t SET UNLOGGED, SET WITHOUT CLUSTER, CLUSTER ON i",
+        "ALTER TABLE t REPLICA IDENTITY USING INDEX i",
+        "ALTER TABLE t ENABLE ALWAYS TRIGGER g, ENABLE REPLICA RULE r, DISABLE TRIGGER USER",
+        "ALTER TABLE t INHERIT u, NO INHERIT v",
+        "ALTER TABLE t OF s.ty",
+        "ALTER TABLE t NOT OF",
+        "ALTER FOREIGN TABLE t OPTIONS (ADD a 'x', SET b 'y', DROP c)",
+        "ALTER FOREIGN TABLE t ALTER COLUMN a OPTIONS (SET b 'y')",
+        "ALTER INDEX i DEPENDS ON EXTENSION e",
+        "ALTER INDEX i NO DEPENDS ON EXTENSION e",
+        "ALTER INDEX i ALTER COLUMN 1 SET STATISTICS 100",
+        "ALTER INDEX i ATTACH PARTITION j",
+        "ALTER MATERIALIZED VIEW v SET TABLESPACE x",
+        "ALTER TABLE t ALTER a SET DATA TYPE text COLLATE \"C\" USING a::text",
+        "ALTER TABLE t ALTER a SET NOT NULL, ALTER a SET STATISTICS DEFAULT, ALTER b SET STORAGE DEFAULT, ALTER c SET COMPRESSION pglz",
+        "ALTER TABLE t ALTER a SET EXPRESSION AS (b + 1), ALTER a DROP EXPRESSION IF EXISTS",
+        "ALTER TABLE t ALTER a SET (n_distinct = 5), ALTER a RESET (n_distinct)",
+        "ALTER TABLE t ALTER a SET GENERATED ALWAYS SET START WITH 5 RESTART WITH 7 SET CYCLE",
+        "ALTER TABLE t ALTER a SET INCREMENT BY 2 SET GENERATED BY DEFAULT RESTART",
+        "ALTER TABLE t ALTER a DROP IDENTITY IF EXISTS",
+        "ALTER TABLE t ADD CONSTRAINT c UNIQUE USING INDEX i DEFERRABLE",
+        "ALTER TABLE t ADD CONSTRAINT c PRIMARY KEY (a, b WITHOUT OVERLAPS)",
+        "ALTER TABLE t DETACH PARTITION p FINALIZE",
+        "ALTER TABLE t ADD IF NOT EXISTS a int",
+        "ALTER TABLE t RENAME CONSTRAINT a TO b",
+        "ALTER TABLE t RENAME a TO b",
+        "ALTER SEQUENCE s SET LOGGED",
+        "ALTER SEQUENCE s AS int MINVALUE 1 NO CYCLE RESTART WITH 5 OWNED BY t.a",
+        "ALTER SEQUENCE IF EXISTS s SET SCHEMA x",
+        "ALTER SEQUENCE s RENAME TO x",
+        "ALTER DEFAULT PRIVILEGES IN SCHEMA s GRANT SELECT ON TABLES TO a",
+        "ALTER DOMAIN d ADD CHECK (VALUE > 1)",
+        "DROP TYPE IF EXISTS s.a, b CASCADE",
+        "DROP ROLE IF EXISTS a, b",
+        "DROP USER MAPPING FOR a SERVER s",
+        "DROP DATABASE IF EXISTS d WITH (FORCE)",
+        "DROP DATABASE d (FORCE)",
+        "DROP OWNED BY a, CURRENT_USER CASCADE",
+        "DROP AGGREGATE a(int)",
+        "DROP RULE r ON t CASCADE",
+        "DROP ROUTINE IF EXISTS f(a int, OUT b text), g",
+        "DROP STATISTICS s",
+        "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY, ISOLATION LEVEL REPEATABLE READ",
+        "SET CONSTRAINTS a, s.b DEFERRED",
+        "SET CONSTRAINTS ALL IMMEDIATE",
+        "SET TRANSACTION SNAPSHOT 'x'",
+        "SET TRANSACTION ISOLATION LEVEL READ COMMITTED, NOT DEFERRABLE",
+        "SET ROLE NONE",
+        "SET SESSION AUTHORIZATION DEFAULT",
+        "SET NAMES 'utf8'",
+        "SET LOCAL TIME ZONE INTERVAL '1' HOUR TO MINUTE",
+        "SET TIME ZONE LOCAL",
+        "SET TIME ZONE -7",
+        "SET a.b TO DEFAULT",
+        "SET SCHEMA 's'",
+        "SET XML OPTION DOCUMENT",
+        "COMMENT ON CONSTRAINT c ON DOMAIN d IS NULL",
+        "COMMENT ON FUNCTION f(int) IS 'x'",
+        "CREATE POLICY p ON t AS RESTRICTIVE FOR UPDATE USING (a)",
+        "CREATE INDEX i ON t USING btree (a int4_ops (x = 1) ASC NULLS FIRST, lower(b)) NULLS NOT DISTINCT TABLESPACE x",
+        "CREATE SCHEMA s CREATE TABLE t (a int) GRANT SELECT ON t TO a",
+        "CREATE SCHEMA AUTHORIZATION a",
+        "CREATE DOMAIN d int CONSTRAINT c CHECK (VALUE > 1) NOT NULL DEFAULT 5",
+        "CREATE TYPE t AS RANGE (subtype = float8, subtype_diff = f)",
+        "CREATE TYPE t (INPUT = f, OUTPUT = g, LIKE = int)",
+        "CREATE TYPE t",
+        "CREATE TYPE t AS ENUM ()",
+        "CREATE RECURSIVE VIEW v (a, b) AS SELECT 1, 2",
+        "CREATE TEMPORARY VIEW v AS VALUES (1)",
+        "CREATE LOCAL TEMPORARY SEQUENCE IF NOT EXISTS s",
+        "CREATE MATERIALIZED VIEW v (a) USING heap WITH (fillfactor = 70) TABLESPACE x AS SELECT 1 WITH DATA",
+        "GRANT CREATE ON FOREIGN DATA WRAPPER w TO a; GRANT SET ON PARAMETER a.b TO c",
+        "CREATE USER MAPPING IF NOT EXISTS FOR CURRENT_USER SERVER s OPTIONS (user 'a', password 'b')",
+        "ALTER USER MAPPING FOR a SERVER s OPTIONS (SET password 'b')",
+        "ALTER DOMAIN d SET DEFAULT 1 + 2",
+        "ALTER DOMAIN d DROP CONSTRAINT IF EXISTS c CASCADE",
+        "ALTER DOMAIN d VALIDATE CONSTRAINT c",
+        "ALTER DOMAIN d OWNER TO CURRENT_USER",
+        "ALTER DOMAIN d DROP NOT NULL",
+        "ALTER DEFAULT PRIVILEGES FOR ROLE a, b IN SCHEMA s REVOKE GRANT OPTION FOR ALL ON TABLES FROM c CASCADE",
+        "COMMENT ON CONSTRAINT c ON t IS NULL",
+        "COMMENT ON FUNCTION f(int, text) IS 'x'",
+        "COMMENT ON AGGREGATE a(*) IS 'x'",
+        "CREATE AGGREGATE a (int) (SFUNC = f, STYPE = int[], SORTOP = <, INITCOND = '{}')",
+        "CREATE OPERATOR === (LEFTARG = int, RIGHTARG = int, FUNCTION = f, COMMUTATOR = OPERATOR(s.===), HASHES)",
+        "CREATE TRIGGER g AFTER INSERT ON t REFERENCING NEW TABLE AS n FOR EACH STATEMENT EXECUTE FUNCTION f()",
+        "CREATE TABLE p PARTITION OF t FOR VALUES WITH (MODULUS 4, REMAINDER 0)",
+        "ALTER TABLE t ALTER COLUMN a SET STATISTICS 100, ALTER COLUMN b SET STORAGE EXTERNAL, CLUSTER ON i, SET (fillfactor = 70)",
+        "ALTER TYPE t ADD ATTRIBUTE a int CASCADE, DROP ATTRIBUTE IF EXISTS b, ALTER ATTRIBUTE c TYPE text",
+        "ALTER TABLE s.t SET SCHEMA u; ALTER VIEW v RENAME TO w",
+        "CREATE OPERATOR s.=== (LEFTARG = int, RIGHTARG = int, FUNCTION = s.f)",
+        "COMMENT ON OPERATOR === (int, int) IS 'x'",
+        "ALTER ROLE a VALID UNTIL 'infinity' PASSWORD NULL",
+    });
+    try expectInvalid(&.{.postgres}, &.{
+        "GRANT SELECT ON t ^a",
+        "GRANT SELECT ON ^TABLE TO a",
+        "GRANT admin TO a WITH ADMIN ^MAYBE",
+        "REVOKE SELECT ON t ^TO a",
+        "CREATE USER MAPPING FOR a ^OPTIONS (x 'y')",
+        "CREATE USER MAPPING FOR a SERVER s OPTIONS (^)",
+        "ALTER USER MAPPING FOR a SERVER s^",
+        "ALTER DOMAIN d ^TYPE int",
+        "ALTER DOMAIN d ADD CONSTRAINT c ^UNIQUE",
+        "ALTER DEFAULT PRIVILEGES ^SELECT ON TABLES TO a",
+        "ALTER DEFAULT PRIVILEGES GRANT SELECT ON ^TABLE TO a",
+        "ALTER DEFAULT PRIVILEGES IN ^SCHEME s GRANT SELECT ON TABLES TO a",
+        "ALTER GROUP ^ADD USER a",
+        "ALTER GROUP g ^ADD a",
+        "ALTER SYSTEM ^a = 1",
+        "COMMENT ON ^TABEL t IS 'x'",
+        "COMMENT ON TABLE t ^'x'",
+        "COMMENT ON FUNCTION f(int)^",
+        "COMMENT ON COLUMN t.a IS ^5",
+        "CREATE TABLE p PARTITION OF t FOR VALUES WITH (^FOO 4)",
+        "CREATE TABLE t (a int, CONSTRAINT c ^)",
+        "CREATE FOREIGN TABLE t (a int)^",
+        "CREATE AGGREGATE ^(int) (SFUNC = f)",
+        "CREATE OPERATOR === ^LEFTARG",
+        "CREATE TRIGGER g AFTER INSERT ON t ^DEFERRABLE FOR EACH ROW EXECUTE FUNCTION f()",
+        "CREATE TRANSFORM FOR int LANGUAGE ^(FROM SQL WITH FUNCTION f(internal))",
+        "CREATE ROLE a PASSWORD ^b",
+        "SET TIME ^ZON 'UTC'",
+        "SET SESSION CHARACTERISTICS ^TRANSACTION READ ONLY",
+        "VACUUM (FULL^",
+        "NOTIFY^",
+        "COMMENT ON FUNCTION f(int) ^AS 'x'",
+        "ALTER TABLE t ADD CONSTRAINT c ^a",
+        "CREATE OPERATOR ^a (LEFTARG = int)",
+        "COMMENT ON TABLE t^",
+    });
+}
+
+test "rarer statements of MySQL" {
+    try expectValid(&.{.mysql}, &.{
+        "GRANT SELECT, INSERT (a, b) ON d.* TO 'a'@'%', b WITH GRANT OPTION",
+        "GRANT r1, r2 TO a, b WITH ADMIN OPTION",
+        "REVOKE ALL PRIVILEGES, GRANT OPTION FROM a",
+        "RENAME USER a TO b",
+        "CREATE USER IF NOT EXISTS 'a'@'%' IDENTIFIED BY 'x' DEFAULT ROLE r",
+        "DROP USER IF EXISTS a, b",
+        "START REPLICA",
+        "STOP REPLICA",
+        "SET PASSWORD FOR a = 'x'",
+        "SET ROLE ALL EXCEPT a",
+        "SET NAMES utf8mb4 COLLATE utf8mb4_bin, @a = 1",
+        "SET NAMES DEFAULT",
+        "SET CHARACTER SET 'utf8mb4'",
+        "SET SESSION TRANSACTION ISOLATION LEVEL READ UNCOMMITTED, READ ONLY",
+        "SET TRANSACTION READ WRITE",
+        "SET GLOBAL a = 1, @@session.b = 2, @c := 3, PERSIST d = ON",
+        "CREATE PROCEDURE p(IN a INT) BEGIN SELECT 1; END",
+        "CREATE FUNCTION f(a INT) RETURNS INT DETERMINISTIC RETURN a + 1",
+        "CREATE EVENT e ON SCHEDULE EVERY 1 DAY DO SELECT 1",
+        "CREATE DATABASE d DEFAULT COLLATE = utf8mb4_bin ENCRYPTION = 'Y'",
+        "ALTER DATABASE d READ ONLY = 1",
+        "ALTER SCHEMA CHARACTER SET utf8mb4 COLLATE utf8mb4_bin",
+        "ALTER VIEW v (a, b) AS SELECT 1, 2 WITH LOCAL CHECK OPTION",
+        "ALTER DEFINER = CURRENT_USER() SQL SECURITY DEFINER VIEW v AS SELECT 1",
+        "ALTER USER a IDENTIFIED BY 'x'",
+        "ALTER EVENT e DISABLE",
+        "ALTER TABLE t",
+        "CREATE TABLE t (a INT, CONSTRAINT c CHECK (a > 1) NOT ENFORCED, CONSTRAINT PRIMARY KEY (a), CONSTRAINT u UNIQUE KEY k USING BTREE (a) KEY_BLOCK_SIZE = 8 INVISIBLE)",
+        "CREATE TABLE t (a INT COLUMN_FORMAT FIXED STORAGE DISK, b INT ENGINE_ATTRIBUTE = '{}', c GEOMETRY NOT NULL SRID 4326)",
+        "CREATE TABLE t (a INT CONSTRAINT c CHECK (a > 1) ENFORCED, b INT CHECK (b), c INT AS (a + 1) VIRTUAL NOT NULL)",
+        "CREATE TABLE t (a VARCHAR(10) CHARSET utf8mb4 BINARY, b CHAR BYTE, c NATIONAL VARCHAR(5), d LONG, e SET('a', 'b') CHARACTER SET latin1, f BIT(3) DEFAULT b'101')",
+        "CREATE TABLE t (a DATETIME(6) DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6), b DATE DEFAULT (curdate()), c INT DEFAULT -1, d BOOL DEFAULT TRUE)",
+        "CREATE TABLE t (a INT) TABLESPACE x STORAGE DISK ENGINE InnoDB UNION = (a, b)",
+        "CREATE TABLE t (a INT) TABLESPACE = x, ROW_FORMAT = DYNAMIC, STATS_PERSISTENT = 1, DATA DIRECTORY = '/x'",
+        "CREATE TABLE t (a INT) UNION = ()",
+        "CREATE TABLE t (a INT) PARTITION BY RANGE (a) SUBPARTITION BY HASH (a) SUBPARTITIONS 2 (PARTITION p VALUES LESS THAN (1) (SUBPARTITION s0, SUBPARTITION s1 ENGINE = InnoDB))",
+        "CREATE TABLE t (a INT) PARTITION BY KEY ALGORITHM = 2 (a) PARTITIONS 3",
+        "CREATE TABLE t (a INT) PARTITION BY KEY () PARTITIONS 3",
+        "CREATE TABLE t (a INT) IGNORE SELECT 1 AS a",
+        "CREATE TABLE t (LIKE u)",
+        "CREATE TABLE t (SPATIAL INDEX (g), FULLTEXT KEY f (a, b), UNIQUE (a DESC), FOREIGN KEY k (a) REFERENCES u (a) MATCH FULL ON DELETE RESTRICT)",
+        "CREATE SPATIAL INDEX i ON t (g) COMMENT 'x' VISIBLE",
+        "CREATE INDEX i USING HASH ON t (a, (b + 1) DESC) LOCK = SHARED",
+        "CREATE SPATIAL REFERENCE SYSTEM 4120 NAME 'x'",
+        "ALTER TABLE t ADD PARTITION PARTITIONS 2",
+        "ALTER TABLE t ADD PARTITION (PARTITION p VALUES LESS THAN MAXVALUE)",
+        "ALTER TABLE t DROP PARTITION p, q",
+        "ALTER TABLE t ALTER CHECK c NOT ENFORCED, ALTER INDEX i INVISIBLE, ALTER COLUMN a SET INVISIBLE, ALTER b DROP DEFAULT",
+        "ALTER TABLE t DROP CHECK c, DROP CONSTRAINT d, DROP KEY i, DROP COLUMN a, DROP b",
+        "ALTER TABLE t ALTER CONSTRAINT c ENFORCED",
+        "ALTER TABLE t RENAME COLUMN a TO b, RENAME KEY c TO d, RENAME AS u",
+        "ALTER TABLE t DISCARD PARTITION p, q TABLESPACE",
+        "ALTER TABLE t IMPORT PARTITION ALL TABLESPACE",
+        "ALTER TABLE t COALESCE PARTITION 2",
+        "ALTER TABLE t COALESCE PARTITION LOCAL 2",
+        "ALTER TABLE t EXCHANGE PARTITION p WITH TABLE u WITHOUT VALIDATION",
+        "ALTER TABLE t TRUNCATE PARTITION ALL",
+        "ALTER TABLE t CHECK PARTITION p, q QUICK",
+        "ALTER TABLE t REBUILD PARTITION NO_WRITE_TO_BINLOG p",
+        "ALTER TABLE t REORGANIZE PARTITION",
+        "ALTER TABLE t ENABLE KEYS, FORCE, LOCK = NONE, ALGORITHM INPLACE",
+        "ALTER TABLE t DISCARD TABLESPACE",
+        "ALTER TABLE t ORDER BY a DESC, b",
+        "ALTER TABLE t ADD a INT FIRST, ADD UNIQUE INDEX i (a), ADD CONSTRAINT FOREIGN KEY (a) REFERENCES u (b)",
+        "ALTER TABLE t ADD INDEX i (a) PARTITION BY HASH (a) PARTITIONS 2",
+        "ALTER TABLE t WITH VALIDATION",
+        "DROP TABLES a, b RESTRICT",
+        "DROP TEMPORARY TABLE IF EXISTS a",
+        "DROP INDEX i ON t ALGORITHM = INPLACE LOCK = NONE",
+        "DROP PREPARE s",
+        "DROP DATABASE IF EXISTS d",
+        "DROP PROCEDURE IF EXISTS d.p",
+        "COMMIT WORK AND NO CHAIN NO RELEASE",
+        "ROLLBACK AND CHAIN",
+        "ROLLBACK RELEASE",
+        "BEGIN WORK",
+        "START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY",
+        "DESCRIBE t a",
+        "SET DEFAULT ROLE ALL TO 'a'@'localhost', b",
+        "SET ROLE ALL EXCEPT a, b",
+        "SET RESOURCE GROUP g FOR 1, 2",
+        "SET PASSWORD FOR 'a'@'%' = 'x' REPLACE 'y' RETAIN CURRENT PASSWORD",
+        "ALTER USER USER() IDENTIFIED BY 'x'",
+        "ALTER USER CURRENT_USER() IDENTIFIED BY 'x'",
+        "GRANT PROXY ON 'a'@'%' TO 'b'@'%' WITH GRANT OPTION",
+        "CREATE USER 'a'@127.0.0.1 IDENTIFIED BY 'x', b@my.example REQUIRE SSL",
+        "CREATE FUNCTION f () RETURNS INT COMMENT 'x' LANGUAGE SQL DETERMINISTIC RETURN 1",
+        "CREATE FUNCTION f RETURNS STRING SONAME 'x.so'",
+        "CREATE PROCEDURE p (IN a INT, OUT b VARCHAR(10) CHARACTER SET utf8mb4, INOUT c DECIMAL(10, 2)) SELECT 1",
+        "CREATE EVENT IF NOT EXISTS e ON SCHEDULE EVERY 1 DAY STARTS '2030-01-01' ENDS '2031-01-01' ON COMPLETION PRESERVE DISABLE COMMENT 'x' DO SELECT 1",
+        "CREATE EVENT e ON SCHEDULE AT CURRENT_TIMESTAMP + INTERVAL 1 HOUR DO SELECT 1",
+        "CREATE DEFINER = CURRENT_USER() SQL SECURITY DEFINER VIEW v AS SELECT 1",
+        "CREATE TABLE t (a INT) PARTITION BY RANGE (a) SUBPARTITION BY HASH (a) SUBPARTITIONS 2 (PARTITION p VALUES LESS THAN (10) (SUBPARTITION x, SUBPARTITION y))",
+        "CREATE TABLE t (a INT) PARTITION BY LIST (a) (PARTITION p VALUES IN (1, 2), PARTITION q VALUES IN (NULL))",
+        "ALTER TABLE t ADD CONSTRAINT c CHECK (a > 1) NOT ENFORCED, ALTER CHECK c ENFORCED, DROP CHECK c",
+        "PREPARE s FROM 'SELECT 1'",
+        "DROP SPATIAL REFERENCE SYSTEM IF EXISTS 4120",
+        "SET @a = 1, @@session.b = 2, GLOBAL c = 3, PERSIST d = 4",
+    });
+    try expectInvalid(&.{.mysql}, &.{
+        "CREATE USER IDENTIFIED ^BY 'x'",
+        "CREATE USER a IDENTIFIED ^'x'",
+        "CREATE USER a IDENTIFIED BY^",
+        "CREATE USER a ^IDENTIFED BY 'x'",
+        "ALTER USER a IDENTIFIED ^AS 'x'",
+        "GRANT SELECT ON t ^FROM a",
+        "GRANT SELECT ON d. ^TO a",
+        "GRANT SELECT ON t TO a ^WHIT GRANT OPTION",
+        "GRANT PROXY ^TO a",
+        "REVOKE SELECT ON t ^TO a",
+        "RENAME USER a ^b",
+        "SET ROLE^",
+        "SET DEFAULT ROLE ^TO a",
+        "SET PASSWORD FOR a ^'x'",
+        "PREPARE s ^'SELECT 1'",
+        "PREPARE s FROM^",
+        "CREATE EVENT e ^DO SELECT 1",
+        "CREATE EVENT e ON SCHEDULE ^DAILY DO SELECT 1",
+        "CREATE EVENT e ON SCHEDULE EVERY 1 DAY^",
+        "CREATE EVENT e ON SCHEDULE EVERY 1 DAY DO^",
+        "ALTER EVENT e^",
+        "CREATE FUNCTION f () RETURN ^1",
+        "CREATE FUNCTION f (a^) RETURNS INT RETURN 1",
+        "CREATE FUNCTION f () RETURNS INT^",
+        "CREATE PROCEDURE p (IN a INT ^SELECT 1",
+        "CREATE PROCEDURE p () COMMENT ^x SELECT 1",
+        "CREATE DEFINER = ^1 VIEW v AS SELECT 1",
+        "CREATE ALGORITHM = ^FAST VIEW v AS SELECT 1",
+        "CREATE SQL SECURITY ^OWNER VIEW v AS SELECT 1",
+        "CREATE SERVER^",
+        "CREATE TABLE t (a INT) PARTITION BY LIST (a) (PARTITION p VALUES ^(1))",
+        "CREATE TABLE t (a INT) PARTITION BY LIST (a) (PARTITION p VALUES IN (1)^",
+        "CREATE SPATIAL REFERENCE SYSTEM ^x NAME 'y'",
+        "DROP USER^",
+        "DROP SERVER^",
+        "ALTER TABLE t ADD CONSTRAINT c ^a",
+        "CREATE TABLE t (a DECIMAL(^x))",
+    });
+}
+
+test "rarer statements of MariaDB" {
+    try expectValid(&.{.mysql}, &.{
+        "CREATE SEQUENCE IF NOT EXISTS s START WITH 1 INCREMENT BY 2 MINVALUE = 1 NOMAXVALUE CACHE 10 NOCYCLE ENGINE = InnoDB",
+        "CREATE TEMPORARY SEQUENCE s",
+        "ALTER SEQUENCE IF EXISTS s RESTART WITH 5 MAXVALUE 10",
+        "ALTER SEQUENCE s RESTART 50",
+        "ALTER SEQUENCE s RESTART",
+        "ALTER SEQUENCE s INCREMENT 2 NO MAXVALUE",
+        "DROP SEQUENCE IF EXISTS s, u",
+        "CREATE TABLE t (a INT DEFAULT NEXT VALUE FOR s, b INT DEFAULT nextval(s), c UUID DEFAULT uuid(), d INT CHECK (d > 1))",
+        "CREATE TABLE t (a INT, s TIMESTAMP(6) GENERATED ALWAYS AS ROW START, e TIMESTAMP(6) GENERATED ALWAYS AS ROW END, PERIOD FOR SYSTEM_TIME (s, e)) WITH SYSTEM VERSIONING",
+        "CREATE TABLE t (a INT, PERIOD FOR p (s, e), UNIQUE (a, p WITHOUT OVERLAPS))",
+        "CREATE TABLE t (a VARCHAR(50) COMPRESSED, b INT INVISIBLE, INDEX i (a) IGNORED, VECTOR INDEX (v) M = 8 DISTANCE = cosine)",
+        "CREATE TABLE t (a INT) PARTITION BY SYSTEM_TIME INTERVAL 1 MONTH (PARTITION p HISTORY, PARTITION q CURRENT)",
+        "CREATE TABLE t (a INT) PARTITION BY SYSTEM_TIME LIMIT 1000 PARTITIONS 3",
+        "ALTER TABLE t ADD SYSTEM VERSIONING, DROP SYSTEM VERSIONING",
+        "ALTER TABLE t ADD PERIOD FOR p (s, e)",
+        "ALTER TABLE IF EXISTS t WAIT 5 ADD COLUMN IF NOT EXISTS a INT",
+        "ALTER ONLINE TABLE t NOWAIT DROP COLUMN IF EXISTS a",
+        "ALTER IGNORE TABLE t ADD INDEX IF NOT EXISTS i (a)",
+        "ALTER TABLE t ALTER INDEX i NOT IGNORED",
+        "ALTER TABLE t RENAME INDEX IF EXISTS i TO j",
+        "ALTER TABLE t CONVERT PARTITION p TO TABLE u",
+        "ALTER TABLE t CONVERT TABLE u TO PARTITION p VALUES LESS THAN (5)",
+        "BEGIN NOT ATOMIC SELECT 1; END",
+        "SET STATEMENT max_statement_time = 1 FOR SELECT 1",
+        "SET ROLE r",
+        "CREATE TABLE IF NOT EXISTS t (a INT) REPLACE SELECT 1 AS a",
+        "CREATE DATABASE d COMMENT 'x'",
+        "CREATE AGGREGATE FUNCTION f(a INT) RETURNS INT BEGIN RETURN 1; END",
+        "CREATE UNIQUE INDEX IF NOT EXISTS i ON t (a)",
+        "DROP INDEX IF EXISTS i ON t",
+        "TRUNCATE TABLE t",
+        "CREATE ROLE r WITH ADMIN CURRENT_USER",
+        "CREATE PACKAGE BODY IF NOT EXISTS d.p AS a INT; END",
+        "SET STATEMENT max_statement_time = 1, a.b = 2 FOR SELECT 1",
+        "SET DEFAULT ROLE r FOR 'a'@'%'",
+        "CREATE TABLE t (a INT) WITH SYSTEM VERSIONING PARTITION BY SYSTEM_TIME INTERVAL 1 MONTH (PARTITION p HISTORY, PARTITION q CURRENT)",
+        "CREATE FUNCTION f (a INT DEFAULT 1) RETURNS INT RETURN a",
+        "GRANT SELECT ON t TO a IDENTIFIED BY 'x', b WITH MAX_USER_CONNECTIONS 5",
+    });
+    try expectInvalid(&.{.mysql}, &.{
+        "CREATE SEQUENCE START ^1",
+        "CREATE SEQUENCE s START ^x",
+        "ALTER SEQUENCE s^",
+        "CREATE ROLE r WITH ^ADMN u",
+        "SET STATEMENT a ^1 FOR SELECT 1",
+    });
+}
+
+test "rarer statements of SQLite" {
+    try expectValid(&.{.sqlite}, &.{
+        "CREATE TABLE t (a INT REFERENCES u (b) MATCH FULL ON DELETE SET NULL ON INSERT CASCADE NOT DEFERRABLE INITIALLY IMMEDIATE)",
+        "CREATE TABLE t (a, FOREIGN KEY (a) REFERENCES u DEFERRABLE INITIALLY DEFERRED)",
+        "CREATE TABLE t (a CONSTRAINT c CHECK (a > 1) CONSTRAINT d UNIQUE ON CONFLICT ROLLBACK, b GENERATED ALWAYS AS (a) VIRTUAL)",
+        "CREATE TABLE IF NOT EXISTS main.t AS SELECT 1",
+        "CREATE TEMP VIEW IF NOT EXISTS v (a, b) AS SELECT 1, 2",
+        "ANALYZE main.t",
+        "REINDEX t",
+        "DETACH DATABASE x",
+        "DETACH x",
+        "VACUUM main",
+        "SAVEPOINT 'x'",
+        "ROLLBACK TRANSACTION TO x",
+        "RELEASE x",
+        "BEGIN DEFERRED TRANSACTION",
+        "PRAGMA a(1)",
+        "PRAGMA main.a = -1",
+        "ALTER TABLE main.t RENAME a TO b",
+        "ALTER TABLE t DROP a",
+        "ALTER TABLE t ADD COLUMN a INT NOT NULL DEFAULT 1 REFERENCES u",
+        "DROP VIEW IF EXISTS main.v",
+        "DROP TRIGGER g",
+        "CREATE TRIGGER IF NOT EXISTS main.g INSTEAD OF DELETE ON v BEGIN DELETE FROM t WHERE a = old.a; INSERT INTO t VALUES (1); END",
+        "CREATE UNIQUE INDEX IF NOT EXISTS main.i ON t (a, b COLLATE NOCASE DESC)",
+        "ATTACH 'x' AS y",
+        "COMMIT TRANSACTION",
+        "END",
+    });
+}
+
+test "rarer statements of ClickHouse" {
+    try expectValid(&.{.clickhouse}, &.{
+        "REPLACE TABLE t (a Int8) ENGINE = Memory",
+        "CREATE OR REPLACE TABLE t (a Int8) ENGINE = Memory",
+        "CREATE TEMPORARY TABLE t (a Int8)",
+        "ALTER USER u RENAME TO v",
+        "ALTER ROLE r SETTINGS a = 1",
+        "DROP USER IF EXISTS u",
+        "DROP ROW POLICY p ON t",
+        "GRANT r TO u",
+        "REVOKE INSERT ON t FROM u",
+        "CREATE USER u IDENTIFIED WITH plaintext_password BY 'x' DEFAULT ROLE r",
+        "CREATE UNIQUE INDEX IF NOT EXISTS i ON t (a) TYPE minmax GRANULARITY 2",
+        "CREATE INDEX i ON d.t a TYPE minmax",
+        "CREATE VIEW v (a Int8, b String) AS SELECT 1, 'x'",
+        "CREATE MATERIALIZED VIEW v REFRESH EVERY 1 HOUR OFFSET 5 MINUTE DEPENDS ON u APPEND TO t (a Int8) AS SELECT 1",
+        "CREATE MATERIALIZED VIEW v TO t DEFINER = u SQL SECURITY DEFINER AS SELECT 1",
+        "CREATE MATERIALIZED VIEW v (a Int8) ENGINE = Memory POPULATE AS SELECT 1",
+        "CREATE WINDOW VIEW v TO t INNER ENGINE = Memory WATERMARK = ASCENDING AS SELECT 1 GROUP BY tumble(a, INTERVAL 1 DAY)",
+        "CREATE TABLE t (a Int8, FOREIGN KEY (a) REFERENCES u (b)) ENGINE = Memory",
+        "CREATE TABLE t UUID '61f0c404-5cb3-11e7-907b-a6006ad3dba0' (a Int8, CONSTRAINT c ASSUME a > 1) ENGINE = MergeTree ORDER BY a",
+        "CREATE TABLE t CLONE AS u",
+        "CREATE TABLE t EMPTY AS SELECT 1",
+        "CREATE TABLE t AS numbers(5)",
+        "CREATE TABLE t (a Int8) ENGINE = MergeTree ORDER BY a TTL b + INTERVAL 1 DAY GROUP BY a SET c = max(c), d + INTERVAL 1 DAY RECOMPRESS CODEC(ZSTD(1))",
+        "CREATE TABLE t (a Int8) ENGINE = MergeTree ORDER BY a TTL b + INTERVAL 1 DAY DELETE WHERE a = 1",
+        "CREATE DATABASE IF NOT EXISTS d ON CLUSTER c ENGINE = Memory COMMENT 'x'",
+        "CREATE DICTIONARY d (a UInt64 DEFAULT 0) PRIMARY KEY a SOURCE(CLICKHOUSE(TABLE 't')) LAYOUT(FLAT()) LIFETIME(MIN 0 MAX 1)",
+        "ALTER TABLE t MODIFY COLUMN a REMOVE TTL",
+        "ALTER TABLE t MODIFY COLUMN a MODIFY SETTING x = 1",
+        "ALTER TABLE t MODIFY COLUMN a RESET SETTING x, y",
+        "ALTER TABLE t ALTER COLUMN a TYPE Int8 AFTER b",
+        "ALTER TABLE t MODIFY COLUMN IF EXISTS a Int8 DEFAULT 1 FIRST",
+        "ALTER TABLE t RENAME COLUMN IF EXISTS a TO b",
+        "ALTER TABLE t COMMENT COLUMN IF EXISTS a 'x'",
+        "ALTER TABLE t ADD INDEX IF NOT EXISTS i a TYPE minmax GRANULARITY 1 AFTER j",
+        "ALTER TABLE t ADD CONSTRAINT IF NOT EXISTS c CHECK a > 1",
+        "ALTER TABLE t ADD PROJECTION IF NOT EXISTS p (SELECT a ORDER BY b) FIRST",
+        "ALTER TABLE t CLEAR COLUMN a IN PARTITION 'x'",
+        "ALTER TABLE t MATERIALIZE INDEX i IN PARTITION ID 'x'",
+        "ALTER TABLE t RESET SETTING a, b",
+        "ALTER TABLE t ADD STATISTICS IF NOT EXISTS a, b TYPE tdigest, uniq",
+        "ALTER TABLE t MODIFY STATISTICS a TYPE tdigest",
+        "ALTER TABLE t DROP STATISTICS IF EXISTS a",
+        "ALTER TABLE t MATERIALIZE STATISTICS a",
+        "ALTER TABLE t MODIFY ORDER BY (a, b)",
+        "ALTER TABLE t MODIFY SAMPLE BY a",
+        "ALTER TABLE t REMOVE SAMPLE BY",
+        "ALTER TABLE t REMOVE TTL",
+        "ALTER TABLE t MODIFY COMMENT 'x'",
+        "ALTER TABLE t MODIFY QUERY SELECT 1",
+        "ALTER TABLE t DELETE IN PARTITION 'x' WHERE a = 1",
+        "ALTER TABLE t DETACH PARTITION ALL",
+        "ALTER TABLE t DROP DETACHED PARTITION 'x'",
+        "ALTER TABLE t ATTACH PARTITION 'x' FROM u",
+        "ALTER TABLE t REPLACE PARTITION 'x' FROM u",
+        "ALTER TABLE t MOVE PARTITION 'x' TO TABLE u",
+        "ALTER TABLE t MOVE PART 'x' TO DISK 'y'",
+        "ALTER TABLE t FREEZE PARTITION 'x' WITH NAME 'y'",
+        "ALTER TABLE t FREEZE",
+        "ALTER TABLE t UNFREEZE WITH NAME 'y'",
+        "ALTER TABLE t FETCH PARTITION 'x' FROM '/y'",
+        "ALTER TABLE t MATERIALIZE TTL",
+        "ALTER TABLE t APPLY DELETED MASK",
+        "ALTER TABLE t FORGET PARTITION 'x'",
+        "ALTER TABLE t ADD COLUMN a Int8, DROP COLUMN b SETTINGS mutations_sync = 1",
+        "ALTER TABLE t (ADD COLUMN a Int8), (DROP COLUMN b)",
+        "DROP TABLE a, b NO DELAY",
+        "DROP VIEW v SYNC",
+        "DROP TEMPORARY TABLE t",
+        "DROP DATABASE d",
+        "GRANT CURRENT GRANTS(SELECT ON d.*, INSERT ON d.t) TO u",
+        "REVOKE ALL FROM ALL EXCEPT a, b",
+        "GRANT ON CLUSTER c r1, r2 TO u WITH ADMIN OPTION",
+        "GRANT SELECT(a, b) ON d.t TO 'u' WITH GRANT OPTION WITH REPLACE OPTION",
+        "CREATE ROW POLICY p ON d.t, q ON d.u FOR SELECT USING a = 1 TO ALL",
+        "DROP ROW POLICY IF EXISTS p ON d.t, q ON d.u",
+        "CREATE VIEW v (a Int8) COMMENT 'x' AS SELECT 1",
+        "CREATE MATERIALIZED VIEW v TO t (a Int8) DEFINER = u SQL SECURITY DEFINER AS SELECT 1 AS a",
+        "CREATE MATERIALIZED VIEW v REFRESH EVERY 1 HOUR OFFSET 5 MINUTE APPEND TO t EMPTY AS SELECT 1 AS a",
+        "CREATE DICTIONARY d (a UInt64 DEFAULT 0 HIERARCHICAL, b String DEFAULT '' EXPRESSION upper(c), s Date, e Date) PRIMARY KEY a SOURCE(CLICKHOUSE(TABLE 't')) LAYOUT(RANGE_HASHED(range_lookup_strategy 'max')) LIFETIME(MIN 1 MAX 10) RANGE(MIN s MAX e) SETTINGS(format_csv_allow_single_quotes = 1) COMMENT 'x'",
+        "CREATE TABLE t (a Int8 EPHEMERAL COMMENT 'x', b String COLLATE binary, c DOUBLE PRECISION, d Int8 STATISTICS(tdigest), PRIMARY KEY (a)) ENGINE = Memory",
+        "CREATE TABLE t (a Date, b Int8) ENGINE = MergeTree ORDER BY a TTL a + INTERVAL 1 DAY RECOMPRESS CODEC(ZSTD(3)), a + INTERVAL 1 MONTH GROUP BY a SET b = max(b), a + INTERVAL 1 YEAR DELETE WHERE b = 1",
+        "ALTER TABLE t MODIFY SETTING a = 1, b = 'x'",
+        "ALTER TABLE t REPLACE PARTITION '1' FROM u",
+        "ALTER TABLE t ATTACH PARTITION ID '1' FROM u",
+        "ALTER TABLE t MOVE PARTITION '1' TO TABLE d.u",
+        "ALTER TABLE t FREEZE PARTITION '1' WITH NAME 'x'",
+        "ALTER TABLE t FETCH PARTITION '1' FROM '/x'",
+        "ALTER TABLE t MATERIALIZE COLUMN a IN PARTITION '1'",
+        "CREATE ROW POLICY OR REPLACE p ON CLUSTER c ON d.t USING 1 TO ALL",
+        "DROP TABLE a PARALLEL WITH DROP TABLE b",
+        "ALTER ROW POLICY IF EXISTS p ON t USING a = 1 TO ALL",
+        "CREATE TABLE t (a Date, b Int8, c Int8) ENGINE = MergeTree ORDER BY (a, b) TTL a + INTERVAL 1 DAY GROUP BY a, b SET c = max(c), b = 1",
+        "ALTER TABLE t DETACH PART 'x', DROP DETACHED PARTITION '1'",
+        "ALTER TABLE t UNFREEZE PARTITION '1' WITH NAME 'x'",
+        "ALTER TABLE t ADD STATISTICS a, b TYPE tdigest, uniq",
+        "CREATE WINDOW VIEW v TO t WATERMARK = ASCENDING AS SELECT 1 GROUP BY tumble(a, INTERVAL 1 DAY)",
+    });
+    try expectInvalid(&.{.clickhouse}, &.{
+        "CREATE USER u ^IDENTIFED BY 'x'",
+        "GRANT SELECT ON d.* ^FROM u",
+        "GRANT SELECT ON d.* TO u WITH ^GRANTS OPTION",
+        "CREATE ROW POLICY p ^FOR SELECT USING 1",
+        "DROP ROW POLICY p^",
+        "CREATE DICTIONARY d (a UInt64 ^DEFALT 1) PRIMARY KEY a",
+        "CREATE DICTIONARY d (a UInt64) PRIMARY KEY a SOURCE^",
+        "CREATE DICTIONARY d (a UInt64) PRIMARY KEY a SOURCE(^)",
+        "CREATE DICTIONARY d (a UInt64) PRIMARY KEY a LIFETIME(MIN^)",
+        "CREATE DICTIONARY d (a UInt64) PRIMARY KEY a LAYOUT(FLAT()^",
+        "CREATE VIEW v ^TO t AS SELECT 1",
+        "CREATE MATERIALIZED VIEW v REFRESH ^SOMETIMES AS SELECT 1",
+        "CREATE MATERIALIZED VIEW v TO t^",
+        "CREATE TABLE t (a Int8 CODEC^) ENGINE = Memory",
+        "CREATE TABLE t (a Int8, CONSTRAINT c ^a > 1) ENGINE = Memory",
+        "CREATE TABLE t (a Int8, INDEX i a TYPE^) ENGINE = Memory",
+        "CREATE TABLE t (a Int8, PROJECTION p ^SELECT a) ENGINE = Memory",
+        "CREATE TABLE t (a Int8) ENGINE = MergeTree ORDER BY a TTL a TO ^TAPE 'x'",
+        "CREATE TABLE t (a Int8) ENGINE = MergeTree ORDER BY a TTL a RECOMPRESS ^ZSTD",
+        "ALTER TABLE t MODIFY SETTING a ^1",
+        "ALTER TABLE t DROP PARTITION^",
+        "ALTER TABLE t MOVE PARTITION '1' ^DISK 'x'",
+        "ALTER TABLE t REPLACE PARTITION '1' ^u",
+        "ALTER TABLE t ADD INDEX i a ^minmax",
+        "ALTER TABLE t RENAME COLUMN a ^b",
+        "ALTER USER u ^FOO",
+        "RENAME TABLE a ^b",
+        "DROP TABLE a PARALLEL ^DROP TABLE b",
+        "ALTER ROW POLICY p ^USING 1",
+        "CREATE WINDOW VIEW v^",
+        "CREATE DICTIONARY d (a ^) PRIMARY KEY a",
+        "ALTER TABLE t ADD COLUMN a Int8 ^FOO",
+    });
+}
+
 test "holes in definitions" {
     try expectValid(every, &.{
         "CREATE TABLE \x01 (\x01)",
@@ -3175,6 +4708,59 @@ test "holes in definitions" {
     try expectValid(&.{ .postgres, .mysql, .sqlite }, &.{
         "CREATE \x01 INDEX \x01 ON \x01 (\x01, a \x01) \x01",
         "CREATE TABLE t (a \x01 NOT NULL DEFAULT \x01)",
+    });
+    try expectValid(&.{.postgres}, &.{
+        "GRANT \x01 ON t TO \x01; GRANT SELECT ON \x01 TO a \x01; REVOKE \x01 FROM \x01",
+        "CREATE USER MAPPING FOR \x01 SERVER \x01 OPTIONS (\x01, a \x01)",
+        "CREATE ROLE \x01 WITH \x01 PASSWORD \x01; ALTER ROLE \x01 \x01",
+        "CREATE AGGREGATE \x01 (\x01) (\x01, SFUNC = \x01); CREATE OPERATOR \x01 (LEFTARG = \x01)",
+        "ALTER DOMAIN \x01 \x01; ALTER DEFAULT PRIVILEGES \x01 GRANT SELECT ON TABLES TO a",
+        "COMMENT ON \x01 t IS \x01; SET \x01 = \x01; SET LOCAL a TO \x01",
+    });
+    try expectValid(&.{.mysql}, &.{
+        "CREATE USER \x01 IDENTIFIED BY \x01 \x01; GRANT \x01 ON \x01.\x01 TO \x01@'%'",
+        "GRANT SELECT ON d.* TO \x01; REVOKE \x01 ON t FROM \x01; DROP USER \x01",
+        "CREATE EVENT \x01 ON SCHEDULE \x01 DO SELECT 1; CREATE EVENT e ON SCHEDULE EVERY \x01 DAY \x01 DO \x01",
+        "CREATE FUNCTION \x01 (\x01) RETURNS \x01 RETURN \x01; CREATE PROCEDURE p (\x01) \x01",
+        "CREATE SEQUENCE s \x01 START \x01; SET \x01 = \x01; PREPARE s FROM \x01",
+    });
+    try expectValid(&.{.clickhouse}, &.{
+        "CREATE USER \x01 \x01; GRANT \x01 ON \x01.* TO \x01; REVOKE \x01 FROM \x01",
+        "CREATE ROW POLICY \x01 ON \x01 \x01; DROP ROLE \x01",
+        "CREATE DICTIONARY \x01 (\x01, a \x01) PRIMARY KEY \x01 SOURCE(\x01) LAYOUT(\x01()) LIFETIME(\x01)",
+        "CREATE \x01 VIEW v \x01 AS SELECT \x01; CREATE MATERIALIZED VIEW v \x01 TO \x01 \x01 AS SELECT 1",
+        "ALTER TABLE t \x01 PARTITION \x01; ALTER TABLE t MODIFY TTL \x01 \x01; ALTER TABLE t MODIFY SETTING a = \x01",
+    });
+    try expectValid(&.{.sqlite}, &.{
+        "PRAGMA \x01 = \x01; ATTACH \x01 AS \x01; INSERT INTO t (\x01) VALUES (\x01) ON CONFLICT \x01 DO UPDATE SET \x01",
+    });
+    try expectValid(&.{.postgres}, &.{
+        "GRANT \x01 ON t TO \x01; GRANT SELECT ON \x01 TO a \x01; REVOKE \x01 FROM \x01",
+        "CREATE USER MAPPING FOR \x01 SERVER \x01 OPTIONS (\x01, a \x01)",
+        "CREATE ROLE \x01 WITH \x01 PASSWORD \x01; ALTER ROLE \x01 \x01",
+        "CREATE AGGREGATE \x01 (\x01) (\x01, SFUNC = \x01); CREATE OPERATOR \x01 (LEFTARG = \x01)",
+        "ALTER DOMAIN \x01 \x01; ALTER DEFAULT PRIVILEGES \x01 GRANT SELECT ON TABLES TO a",
+        "COMMENT ON \x01 t IS \x01; SET \x01 = \x01; SET LOCAL a TO \x01",
+        "CREATE VIEW v AS \x01; INSERT INTO t \x01; INSERT INTO t (a) \x01; WITH a AS (\x01) SELECT 1; SELECT * FROM (\x01) x; EXPLAIN \x01; SELECT 1 UNION \x01; CREATE TABLE t AS \x01",
+    });
+    try expectValid(&.{.mysql}, &.{
+        "CREATE USER \x01 IDENTIFIED BY \x01 \x01; GRANT \x01 ON \x01.\x01 TO \x01@'%'",
+        "GRANT SELECT ON d.* TO \x01; REVOKE \x01 ON t FROM \x01; DROP USER \x01",
+        "CREATE EVENT \x01 ON SCHEDULE \x01 DO SELECT 1; CREATE EVENT e ON SCHEDULE EVERY \x01 DAY \x01 DO \x01",
+        "CREATE FUNCTION \x01 (\x01) RETURNS \x01 RETURN \x01; CREATE PROCEDURE p (\x01) \x01",
+        "CREATE SEQUENCE s \x01 START \x01; SET \x01 = \x01; PREPARE s FROM \x01",
+        "CREATE VIEW v AS \x01; CREATE TABLE t AS \x01; CREATE TABLE t \x01",
+    });
+    try expectValid(&.{.clickhouse}, &.{
+        "CREATE USER \x01 \x01; GRANT \x01 ON \x01.* TO \x01; REVOKE \x01 FROM \x01",
+        "CREATE ROW POLICY \x01 ON \x01 \x01; DROP ROLE \x01",
+        "CREATE DICTIONARY \x01 (\x01, a \x01) PRIMARY KEY \x01 SOURCE(\x01) LAYOUT(\x01()) LIFETIME(\x01)",
+        "CREATE \x01 VIEW v \x01 AS SELECT \x01; CREATE MATERIALIZED VIEW v \x01 TO \x01 \x01 AS SELECT 1",
+        "ALTER TABLE t \x01 PARTITION \x01; ALTER TABLE t MODIFY TTL \x01 \x01; ALTER TABLE t MODIFY SETTING a = \x01",
+        "CREATE VIEW v AS \x01; CREATE TABLE t ENGINE = Memory AS \x01; CREATE MATERIALIZED VIEW v ENGINE = Memory AS \x01",
+    });
+    try expectValid(&.{.sqlite}, &.{
+        "PRAGMA \x01 = \x01; ATTACH \x01 AS \x01; INSERT INTO t (\x01) VALUES (\x01) ON CONFLICT \x01 DO UPDATE SET \x01",
     });
 }
 

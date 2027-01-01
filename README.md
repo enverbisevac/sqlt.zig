@@ -236,10 +236,10 @@ SELECT * FROM users
 A condition has the same outcome wherever it is repeated, so a `WHERE` under
 `{% if (active or name != null) %}` is fine. What it does not do:
 
-- Queries, changes of rows, `CREATE`, `ALTER`, `DROP` and transactions are checked in
-  full. Of rarer statements, such as `SHOW`, `COPY` and `CREATE USER` in MySQL, only how
-  they start, their parentheses and their commas are. The bodies of procedures, and of
-  triggers in MySQL, are skipped.
+- Queries, changes of rows, `CREATE`, `ALTER`, `DROP`, `GRANT`, `REVOKE` and transactions
+  are checked in full. Of rarer statements, such as `SHOW`, `COPY` and `CREATE SERVER`,
+  only how they start, their parentheses and their commas are. The bodies of procedures,
+  and of triggers in MySQL, are skipped.
 - SQLite takes any words as a type, so `id INT PRIMRY KEY` is valid there.
 - Whether tables, columns, functions and types exist is not checked, so still run your
   queries against a real database.

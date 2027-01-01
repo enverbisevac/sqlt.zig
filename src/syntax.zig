@@ -186,7 +186,7 @@ const reserved: std.EnumArray(Dialect, std.EnumSet(Keyword)) = .init(.{
 /// Words that are not an alias without AS, though they can be a name.
 const not_alias: std.EnumArray(Dialect, std.EnumSet(Keyword)) = .init(.{
     .postgres = setOf("BETWEEN ESCAPE OVER PARTITION SET VALUES"),
-    .mysql = setOf("ESCAPE FORCE FULL MEMBER OFFSET SOUNDS"),
+    .mysql = setOf("ESCAPE FORCE FULL MEMBER OFFSET QUALIFY RETURNING SOUNDS"),
     .sqlite = setOf(
         \\CROSS END EXCEPT FULL GLOB INDEXED INNER INTERSECT LEFT LIKE MATCH NATURAL OFFSET REGEXP RETURNING RIGHT
         \\WINDOW
@@ -267,6 +267,8 @@ pub const Parser = struct {
     tokens: []const Token = &.{},
     tok: Token = .{},
     depth: usize = 0,
+    /// Whether {'a': 1} can be a value here. ClickHouse has it only in VALUES and SETTINGS.
+    takes_maps: bool = false,
     failure: Failure = undefined,
 
     // --- Tokens --------------------------------------------------------------
@@ -546,6 +548,17 @@ pub const Parser = struct {
         return false;
     }
 
+    /// A word that is not one of the keywords.
+    fn skipText(p: *Parser, word: []const u8) bool {
+        if (!p.atText(p.tok, word)) return false;
+        p.advance();
+        return true;
+    }
+
+    fn atText(p: *const Parser, tok: Token, word: []const u8) bool {
+        return tok.kind == .word and std.ascii.eqlIgnoreCase(p.sql[tok.start..tok.end], word);
+    }
+
     pub fn skipOperator(p: *Parser, op: []const u8) bool {
         if (p.tok.kind != .operator) return false;
         if (!p.atOperator(op)) return false;
@@ -611,6 +624,7 @@ pub const Parser = struct {
         };
         if (!ok) return p.fail("a name");
         p.advance();
+        if (p.dialect == .postgres and p.skipWord(.UESCAPE)) try p.expect(.string, "a string");
     }
 
     pub fn parseDotted(p: *Parser) Error!void {
@@ -626,6 +640,7 @@ pub const Parser = struct {
             switch (p.tok.kind) {
                 .word => if (p.dialect == .sqlite and p.isReserved(p.tok.keyword)) return p.fail("a name") else p.advance(),
                 .quoted, .hole => p.advance(),
+                .lbrace => if (p.dialect == .clickhouse) try p.parseBalanced() else return p.fail("a name"),
                 .number => if (p.dialect == .clickhouse) p.advance() else return p.fail("a name"),
                 else => return p.fail("a name"),
             }
@@ -634,8 +649,8 @@ pub const Parser = struct {
 
     /// `name` or `schema.name`
     pub fn parseTableName(p: *Parser) Error!void {
-        if (p.dialect == .clickhouse and p.tok.kind == .lbrace) return p.parseBalanced();
-        try p.expectName("a table name");
+        // {database:Identifier}.name
+        if (p.dialect == .clickhouse and p.tok.kind == .lbrace) try p.parseBalanced() else try p.expectName("a table name");
         try p.parseParts(switch (p.dialect) {
             .postgres, .clickhouse => 3,
             .mysql, .sqlite => 2,
@@ -682,6 +697,8 @@ pub const Parser = struct {
             .lparen => return p.parseQuery(),
             .end => return,
             .word => {},
+            // WITH a AS ({s})
+            .rparen => return if (p.followsHole()) {} else p.fail("a statement"),
             else => return p.fail("a statement"),
         }
         switch (p.tok.keyword) {
@@ -701,22 +718,13 @@ pub const Parser = struct {
             .UPDATE => return p.parseUpdate(),
             .DELETE => return p.parseDelete(),
             .MERGE => if (p.dialect == .postgres) return p.parseMerge(),
-            .EXPLAIN => return p.parseExplain(),
+            .EXPLAIN => return statements.parseExplain(p),
             else => {},
         }
         try statements.parse(p);
     }
 
-    fn parseExplain(p: *Parser) Error!void {
-        p.advance();
-        if (p.at(.lparen) and !p.startsQuery(p.peek())) try p.parseBalanced();
-        // ANALYZE, QUERY PLAN, FORMAT = JSON and other options.
-        while (p.tok.kind != .end and p.tok.kind != .rparen and !p.startsStatement()) p.advance();
-        if (p.tok.kind == .end or p.tok.kind == .rparen) return;
-        try p.parseStatement();
-    }
-
-    fn startsStatement(p: *const Parser) bool {
+    pub fn startsStatement(p: *const Parser) bool {
         return switch (p.tok.keyword) {
             .SELECT, .WITH, .INSERT, .UPDATE, .DELETE, .REPLACE, .VALUES, .CREATE, .MERGE, .TABLE, .EXECUTE, .DECLARE => true,
             else => p.tok.kind == .lparen,
@@ -733,7 +741,7 @@ pub const Parser = struct {
                 .clickhouse => p.after(tok).kind == .lparen,
                 else => true,
             },
-            .TABLE => p.dialect == .postgres,
+            .TABLE => p.is(&.{ .postgres, .mysql }),
             .EXPLAIN => p.dialect == .clickhouse and p.startsExplain(p.after(tok)),
             else => false,
         };
@@ -857,8 +865,8 @@ pub const Parser = struct {
             if (!p.skipWord(.VALUE)) try p.expectWord(.VALUES);
             try p.parseRows();
             if (p.dialect == .postgres) try p.parseQueryTail();
-        } else if (p.at(.end) and p.tok.kind == .hole) {
-            p.advance();
+        } else if ((p.at(.end) or p.at(.semicolon)) and p.followsHole()) {
+            if (p.tok.kind == .hole) p.advance();
         } else {
             if (!p.at(.lparen) and !p.atWord(.SELECT) and !p.atWord(.WITH) and !p.atWord(.TABLE) and
                 !(p.dialect == .clickhouse and p.atWord(.FROM))) return p.fail("VALUES or SELECT");
@@ -885,18 +893,28 @@ pub const Parser = struct {
         try p.parseReturning();
     }
 
+    /// A column to write to: a, a[1], a.b or a[1].b
+    fn parseTargetColumn(p: *Parser) Error!void {
+        try p.expectName("a column name");
+        try p.parseDotted();
+        try p.parseSubscripts();
+        if (p.dialect == .postgres) while (p.tok.kind == .dot) {
+            try p.parseDotted();
+            try p.parseSubscripts();
+        };
+    }
+
     fn parseInsertColumns(p: *Parser) Error!void {
         p.advance();
         if (p.dialect == .mysql and p.skip(.rparen)) return;
         while (true) {
-            // ClickHouse: (* EXCEPT (a))
-            if (p.dialect == .clickhouse and p.skipOperator("*")) {
-                if (p.skipWord(.EXCEPT)) try p.parseBalanced();
-            } else {
-                try p.expectName("a column name");
-                try p.parseDotted();
-                try p.parseSubscripts();
-            }
+            // ClickHouse: (* EXCEPT (a)), (t.* EXCEPT (a)), (COLUMNS('x'))
+            if (p.dialect == .clickhouse and !p.atOperator("*") and p.peek().kind != .lparen and p.after(p.peek()).kind != .operator) {
+                try p.parseTargetColumn();
+            } else if (p.dialect == .clickhouse) {
+                if (!p.skipOperator("*")) try p.parsePrimary();
+                try p.parseColumnModifiers();
+            } else try p.parseTargetColumn();
             if (!p.skip(.comma)) break;
             if (p.dialect == .clickhouse and p.tok.kind == .rparen) break;
         }
@@ -905,6 +923,9 @@ pub const Parser = struct {
 
     /// The rows after VALUES.
     fn parseRows(p: *Parser) Error!void {
+        const takes_maps = p.takes_maps;
+        defer p.takes_maps = takes_maps;
+        p.takes_maps = true;
         while (true) {
             if (p.dialect == .mysql) _ = p.skipWord(.ROW);
             try p.expect(.lparen, "a row in parentheses");
@@ -927,6 +948,8 @@ pub const Parser = struct {
     /// An expression or DEFAULT.
     fn parseValue(p: *Parser) Error!void {
         if (p.dialect != .sqlite and p.tok.keyword == .DEFAULT and p.peek().kind != .lparen) return p.advance();
+        // MariaDB has IGNORE as a value.
+        if (p.dialect == .mysql and p.tok.keyword == .IGNORE) return p.advance();
         return p.parseExpr();
     }
 
@@ -950,7 +973,15 @@ pub const Parser = struct {
         if (p.dialect == .clickhouse) return;
         if (!p.skipWord(.RETURNING)) return;
         // Postgres 18: RETURNING WITH (OLD AS o)
-        if (p.dialect == .postgres and p.skipWord(.WITH)) try p.parseBalanced();
+        if (p.dialect == .postgres and p.skipWord(.WITH)) {
+            try p.expect(.lparen, "(");
+            while (true) {
+                if (!p.skipText("OLD") and !p.skipText("NEW")) try p.expect(.hole, "OLD or NEW");
+                if (p.skipWord(.AS)) try p.expectName("a name");
+                if (!p.skip(.comma)) break;
+            }
+            try p.expect(.rparen, ", or )");
+        }
         try p.parseSelectItems();
     }
 
@@ -958,18 +989,15 @@ pub const Parser = struct {
         while (true) {
             if (p.is(&.{ .postgres, .sqlite }) and p.skip(.lparen)) {
                 while (true) {
-                    try p.expectName("a column name");
+                    try p.parseTargetColumn();
                     if (!p.skip(.comma)) break;
                 }
                 try p.expect(.rparen, ")");
                 try p.parseEquals();
-                try p.parseExpr();
+                try p.parseRowValue();
             } else {
                 const is_hole = p.tok.kind == .hole;
-                if (!p.atName()) return p.fail("a column name");
-                p.advance();
-                try p.parseDotted();
-                try p.parseSubscripts();
+                try p.parseTargetColumn();
                 // A hole may hold the whole assignment.
                 if (!is_hole or p.tok.kind == .operator) {
                     try p.parseEquals();
@@ -978,6 +1006,21 @@ pub const Parser = struct {
             }
             if (!p.skip(.comma)) return;
         }
+    }
+
+    /// The values of (a, b) = (1, DEFAULT)
+    fn parseRowValue(p: *Parser) Error!void {
+        const first = p.tok;
+        const open = if (first.keyword == .ROW) p.peek() else first;
+        if (p.dialect != .postgres or open.kind != .lparen or p.startsQuery(p.after(open)) or p.after(open).kind == .lparen) return p.parseExpr();
+        p.tok = open;
+        p.advance();
+        while (true) {
+            try p.parseValue();
+            if (!p.skip(.comma)) break;
+        }
+        try p.expect(.rparen, ", or )");
+        try p.parsePostfix(first);
     }
 
     fn parseEquals(p: *Parser) Error!void {
@@ -995,17 +1038,19 @@ pub const Parser = struct {
         } else {
             try p.parseTarget();
         }
+        if (p.dialect == .clickhouse) try p.parseOnCluster();
         try p.expectWord(.SET);
         try p.parseAssignments();
+        if (p.dialect == .clickhouse and p.skipWords(.IN, .PARTITION)) try p.parsePartition();
         if (p.is(&.{ .postgres, .sqlite }) and p.skipWord(.FROM)) try p.parseTables();
         try p.parseModifyTail();
     }
 
     /// The table of an UPDATE or DELETE.
     fn parseTarget(p: *Parser) Error!void {
-        if (p.dialect == .postgres) _ = p.skipWord(.ONLY);
+        const is_only = p.dialect == .postgres and p.skipWord(.ONLY);
         try p.parseTableName();
-        if (p.dialect == .postgres) _ = p.skipOperator("*");
+        if (p.dialect == .postgres and !is_only) _ = p.skipOperator("*");
         if (p.skipWord(.AS)) {
             try p.expectName("an alias");
         } else if (p.tok.kind != .string and p.dialect != .sqlite and p.atAlias()) p.advance();
@@ -1033,12 +1078,29 @@ pub const Parser = struct {
             }
         }
         if (p.dialect == .clickhouse and p.skipWord(.SETTINGS)) try p.parseSettings();
-        if (p.dialect == .postgres) try p.parseReturning();
+        // MySQL has no RETURNING, but MariaDB does.
+        if (p.is(&.{ .postgres, .mysql })) try p.parseReturning();
+    }
+
+    /// ON CLUSTER name, in ClickHouse
+    fn parseOnCluster(p: *Parser) Error!void {
+        if (!p.skipWord(.ON)) return;
+        if (!p.skipText("CLUSTER")) return p.fail("CLUSTER");
+        try p.parseBalanced();
     }
 
     fn parseDelete(p: *Parser) Error!void {
         p.advance();
         if (p.dialect == .mysql) {
+            // MariaDB: DELETE HISTORY FROM t BEFORE SYSTEM_TIME x
+            if (p.atText(p.tok, "HISTORY") and p.peek().keyword == .FROM) {
+                p.advance();
+                p.advance();
+                try p.parseDeletedTable();
+                if (!p.skipWord(.BEFORE)) return;
+                if (p.atText(p.tok, "SYSTEM_TIME")) p.advance();
+                return p.parseTimePoint();
+            }
             while (p.skipAny(&.{ .LOW_PRIORITY, .QUICK, .IGNORE })) {}
             if (!p.atWord(.FROM)) {
                 // DELETE a, b FROM a JOIN b
@@ -1053,6 +1115,7 @@ pub const Parser = struct {
             try p.expectWord(.FROM);
             try p.parseDeletedTable();
             if (p.skipWord(.PARTITION)) try p.parseNames();
+            try p.parsePortion();
             if (p.at(.comma)) {
                 while (p.skip(.comma)) try p.parseDeletedTable();
                 try p.expectWord(.USING);
@@ -1068,10 +1131,7 @@ pub const Parser = struct {
         try p.expectWord(.FROM);
         try p.parseTarget();
         if (p.dialect == .clickhouse) {
-            if (p.skipWord(.ON)) {
-                p.advance(); // CLUSTER
-                try p.parseBalanced();
-            }
+            try p.parseOnCluster();
             if (p.skipWords(.IN, .PARTITION)) try p.parsePartition();
         }
         if (p.dialect == .postgres and p.skipWord(.USING)) try p.parseTables();
@@ -1082,7 +1142,10 @@ pub const Parser = struct {
     pub fn parsePartition(p: *Parser) Error!void {
         if (p.skipWord(.ALL)) return;
         // ID is not a keyword.
-        if (p.tok.kind == .word and (p.peek().kind == .string or p.peek().kind == .param)) p.advance();
+        if (p.tok.kind == .word) switch (p.peek().kind) {
+            .string, .param, .lbrace => p.advance(),
+            else => {},
+        };
         try p.parseOperands();
     }
 
@@ -1098,7 +1161,7 @@ pub const Parser = struct {
         try p.expectWord(.INTO);
         try p.parseTarget();
         try p.expectWord(.USING);
-        try p.parseTable();
+        try p.parseJoined();
         try p.expectWord(.ON);
         try p.parseExpr();
         if (!p.atWord(.WHEN)) return p.fail("WHEN");
@@ -1162,6 +1225,11 @@ pub const Parser = struct {
                     if (p.dialect == .postgres) try p.parseStatement() else try p.parseQuery();
                     try p.expect(.rparen, ")");
                     if (p.dialect == .postgres) try p.parseCteTail();
+                    // MariaDB
+                    if (p.dialect == .mysql and p.skipWord(.CYCLE)) {
+                        try p.parseColumnNames();
+                        try p.expectWord(.RESTRICT);
+                    }
                 }
             }
             if (!p.skip(.comma)) return;
@@ -1170,9 +1238,31 @@ pub const Parser = struct {
 
     /// SEARCH and CYCLE
     fn parseCteTail(p: *Parser) Error!void {
-        for ([_]Keyword{ .SEARCH, .CYCLE }) |keyword| {
-            if (!p.skipWord(keyword)) continue;
-            while (p.tok.kind != .rparen and p.tok.kind != .end and !p.startsStatement() and p.tok.keyword != .CYCLE) p.advance();
+        if (p.skipWord(.SEARCH)) {
+            if (!p.skipText("DEPTH") and !p.skipText("BREADTH")) return p.fail("DEPTH or BREADTH");
+            try p.expectWord(.FIRST);
+            try p.expectWord(.BY);
+            try p.parseColumnNames();
+            try p.expectWord(.SET);
+            try p.expectName("a column name");
+        }
+        if (!p.skipWord(.CYCLE)) return;
+        try p.parseColumnNames();
+        try p.expectWord(.SET);
+        try p.expectName("a column name");
+        if (p.skipWord(.TO)) {
+            try p.parsePrimary();
+            try p.expectWord(.DEFAULT);
+            try p.parsePrimary();
+        }
+        try p.expectWord(.USING);
+        try p.expectName("a column name");
+    }
+
+    fn parseColumnNames(p: *Parser) Error!void {
+        while (true) {
+            try p.expectName("a column name");
+            if (!p.skip(.comma)) return;
         }
     }
 
@@ -1211,7 +1301,7 @@ pub const Parser = struct {
     pub fn parseQuery(p: *Parser) Error!void {
         try p.enter();
         defer p.depth -= 1;
-        if (p.dialect == .clickhouse and p.tok.keyword == .EXPLAIN) return p.parseExplain();
+        if (p.dialect == .clickhouse and p.tok.keyword == .EXPLAIN) return statements.parseExplain(p);
         if (p.atWord(.WITH)) try p.parseWith();
         // SQLite: a VALUES list ends the query.
         const ends = p.dialect == .sqlite and p.atWord(.VALUES);
@@ -1249,9 +1339,14 @@ pub const Parser = struct {
             },
             .mysql => {
                 if (p.skipWord(.LIMIT)) {
-                    try p.parseCount();
+                    if (!p.atText(p.peek(), "EXAMINED")) try p.parseCount();
                     if (p.skipWord(.OFFSET) or p.skip(.comma)) try p.parseCount();
-                }
+                    if (p.tok.keyword == .ROWS and p.atText(p.peek(), "EXAMINED")) {
+                        p.advance();
+                        p.advance();
+                        try p.parseCount();
+                    }
+                } else try p.parseMariaDbLimits();
                 if (p.skipWord(.INTO)) try p.parseInto();
                 try p.parseLocking();
                 if (p.skipWord(.INTO)) try p.parseInto();
@@ -1269,6 +1364,23 @@ pub const Parser = struct {
         }
     }
 
+    /// OFFSET n ROWS FETCH FIRST n ROWS ONLY, which MySQL does not have.
+    fn parseMariaDbLimits(p: *Parser) Error!void {
+        if (p.skipWord(.OFFSET)) {
+            try p.parseCount();
+            if (!p.skipAny(&.{ .ROW, .ROWS })) return p.fail("ROWS");
+        }
+        if (p.skipWord(.FETCH)) try p.parseFetch();
+    }
+
+    /// From after FETCH
+    fn parseFetch(p: *Parser) Error!void {
+        if (!p.skipAny(&.{ .FIRST, .NEXT })) return p.fail("FIRST or NEXT");
+        if (!p.atWord(.ROW) and !p.atWord(.ROWS)) try p.parseOperands();
+        if (!p.skipAny(&.{ .ROW, .ROWS })) return p.fail("ROWS");
+        if (!p.skipWord(.ONLY) and !p.skipWords(.WITH, .TIES)) return p.fail("ONLY or WITH TIES");
+    }
+
     fn parsePostgresLimits(p: *Parser) Error!void {
         // Locking clauses may come before or after the others.
         try p.parseLocking();
@@ -1284,10 +1396,7 @@ pub const Parser = struct {
                 _ = p.skipAny(&.{ .ROW, .ROWS });
             } else if (!limited and p.skipWord(.FETCH)) {
                 limited = true;
-                if (!p.skipAny(&.{ .FIRST, .NEXT })) return p.fail("FIRST or NEXT");
-                if (!p.atWord(.ROW) and !p.atWord(.ROWS)) try p.parseOperands();
-                if (!p.skipAny(&.{ .ROW, .ROWS })) return p.fail("ROWS");
-                if (!p.skipWord(.ONLY) and !p.skipWords(.WITH, .TIES)) return p.fail("ONLY or WITH TIES");
+                try p.parseFetch();
             } else break;
         }
         try p.parseLocking();
@@ -1308,14 +1417,21 @@ pub const Parser = struct {
                 try p.parseTableName();
                 if (!p.skip(.comma)) break;
             };
-            if (p.skipWord(.SKIP)) {
-                try p.expectWord(.LOCKED);
-            } else if (p.skipWord(.NOWAIT)) {} else if (p.dialect == .mysql and p.skipWord(.WAIT)) p.advance();
+            try p.parseLockWait();
         }
         if (p.dialect == .mysql and p.skipWords(.LOCK, .IN)) {
             try p.expectWord(.SHARE);
             try p.expectWord(.MODE);
+            try p.parseLockWait();
         }
+    }
+
+    /// What to do with rows that are locked already
+    fn parseLockWait(p: *Parser) Error!void {
+        if (p.skipWord(.SKIP)) return p.expectWord(.LOCKED);
+        if (p.skipWord(.NOWAIT)) return;
+        // MariaDB
+        if (p.dialect == .mysql and p.skipWord(.WAIT)) try p.parseCount();
     }
 
     fn parseClickHouseTail(p: *Parser) Error!bool {
@@ -1329,15 +1445,17 @@ pub const Parser = struct {
             try p.parseExpr();
             _ = p.skipAny(&.{ .ROW, .ROWS });
         }
-        if (p.skipWord(.FETCH)) {
-            p.advance();
-            while (p.tok.kind == .number or p.tok.kind == .param or p.tok.kind == .word) p.advance();
-        }
+        if (p.skipWord(.FETCH)) try p.parseFetch();
         if (p.skipWord(.SETTINGS)) try p.parseSettings();
         // The rest of UNION ALL, whose parts may have a tail of their own.
         if (p.atWord(.UNION) or p.atWord(.INTERSECT) or p.atWord(.EXCEPT)) return true;
         if (p.skipWord(.INTO)) {
-            while (p.tok.kind != .end and p.tok.kind != .semicolon and p.tok.keyword != .FORMAT) p.advance();
+            if (p.tok.kind != .hole) try p.expectWord(.OUTFILE) else p.advance();
+            try p.parseText();
+            if (!p.skipText("APPEND")) _ = p.skipWord(.TRUNCATE);
+            if (p.skipWord(.AND) and !p.skipText("STDOUT")) return p.fail("STDOUT");
+            if (p.skipText("COMPRESSION")) try p.parseText();
+            if (p.skipText("LEVEL")) try p.parseOperands();
         }
         if (p.skipWord(.FORMAT)) {
             if (p.tok.kind != .word and !p.atName()) return p.fail("a format");
@@ -1348,6 +1466,9 @@ pub const Parser = struct {
     }
 
     pub fn parseSettings(p: *Parser) Error!void {
+        const takes_maps = p.takes_maps;
+        defer p.takes_maps = takes_maps;
+        p.takes_maps = true;
         while (true) {
             if (p.tok.kind == .word) p.advance() else try p.expectName("a setting");
             try p.parseDotted();
@@ -1378,7 +1499,17 @@ pub const Parser = struct {
             try p.parseQuery();
             return p.expect(.rparen, ")");
         }
+        if (p.tok.kind == .hole) return p.advance();
         return p.fail("SELECT");
+    }
+
+    /// Whether there is text here that is not known, and was perhaps read as an alias.
+    fn followsHole(p: *const Parser) bool {
+        if (p.tok.kind == .hole) return true;
+        const before = std.mem.trimEnd(u8, p.sql[0..p.tok.start], " \t\r\n");
+        if (before.len < 2 or before[before.len - 1] != hole) return false;
+        const previous = before[before.len - 2];
+        return previous == '(' or tokenizer.isSpace(previous);
     }
 
     /// Reads from after SELECT up to ORDER BY.
@@ -1413,15 +1544,19 @@ pub const Parser = struct {
             try p.parseWindow();
             if (!p.skip(.comma)) break;
         };
-        if (p.dialect == .clickhouse and p.skipWord(.QUALIFY)) try p.parseExpr();
+        if (p.is(&.{ .clickhouse, .mysql }) and p.skipWord(.QUALIFY)) try p.parseExpr();
     }
 
     fn parseInto(p: *Parser) Error!void {
         if (p.dialect == .mysql) {
-            // OUTFILE with its many options, DUMPFILE or variables.
-            if (!p.atWord(.OUTFILE) and !p.atWord(.DUMPFILE) and p.tok.kind != .param and p.tok.kind != .hole) {
-                return p.fail("OUTFILE or a variable");
-            }
+            if (p.skipWord(.DUMPFILE)) return p.parseText();
+            if (p.skipWord(.OUTFILE)) return p.parseOutfile();
+            if (p.tok.kind == .param) while (true) {
+                if (p.tok.kind != .param and !p.atName()) return p.fail("a variable");
+                p.advance();
+                if (!p.skip(.comma)) return;
+            };
+            if (p.tok.kind != .hole) return p.fail("OUTFILE or a variable");
             while (p.tok.kind != .end and p.tok.kind != .semicolon and p.tok.keyword != .FROM and p.tok.keyword != .FOR) {
                 try p.parseBalanced();
             }
@@ -1432,11 +1567,42 @@ pub const Parser = struct {
         try p.parseTableName();
     }
 
+    /// The name of the file of SELECT ... INTO OUTFILE, and its format
+    fn parseOutfile(p: *Parser) Error!void {
+        try p.parseText();
+        if (p.skipWords(.CHARACTER, .SET) and !p.skipWord(.BINARY)) try p.expectName("a character set");
+        for ([_][]const u8{ "FIELDS", "COLUMNS", "LINES" }) |word| {
+            if (!p.skipText(word)) continue;
+            while (true) {
+                if (!p.skipAny(&.{ .TERMINATED, .ENCLOSED, .ESCAPED, .STARTING })) {
+                    if (!p.skipWords(.OPTIONALLY, .ENCLOSED)) break;
+                }
+                try p.expectWord(.BY);
+                try p.parseText();
+            }
+        }
+    }
+
+    /// A string
+    fn parseText(p: *Parser) Error!void {
+        const ok = p.tok.kind == .string or p.tok.kind == .param or p.tok.kind == .hole or p.atDoubleQuoted();
+        if (!ok) return p.fail("a string");
+        p.advance();
+    }
+
     fn parseSelectItems(p: *Parser) Error!void {
         while (true) {
             const is_star = p.skipOperator("*");
             if (is_star) {
-                if (p.dialect == .clickhouse) try p.parseColumnModifiers();
+                if (p.dialect == .clickhouse) {
+                    // * ILIKE 'a%'
+                    if (p.startsNegatable()) |keyword| {
+                        _ = p.skipWord(.NOT);
+                        p.advance();
+                        try p.parseComparison(keyword);
+                    }
+                    try p.parseColumnModifiers();
+                }
             } else {
                 try p.parseExpr();
                 if (p.dialect == .clickhouse) try p.parseColumnModifiers();
@@ -1463,14 +1629,16 @@ pub const Parser = struct {
     /// `* EXCEPT (a) REPLACE (b AS c) APPLY f`
     fn parseColumnModifiers(p: *Parser) Error!void {
         while (true) {
-            if (p.tok.keyword == .EXCEPT and !p.startsQuery(p.peek()) and p.peek().keyword != .ALL) {
+            const next = p.peek().keyword;
+            const query = if (p.peek().kind == .lparen) p.after(p.peek()) else p.peek();
+            if (p.tok.keyword == .EXCEPT and !p.startsQuery(query) and query.kind != .lparen and next != .ALL and next != .DISTINCT) {
                 p.advance();
                 _ = p.skipWord(.STRICT);
-                if (p.at(.lparen)) try p.parseBalanced() else try p.expectName("a column name");
+                if (p.at(.lparen)) try p.parseParens() else if (p.tok.kind == .string) p.advance() else try p.expectName("a column name");
             } else if (p.tok.keyword == .REPLACE or p.tok.keyword == .APPLY) {
                 p.advance();
                 _ = p.skipWord(.STRICT);
-                if (p.at(.lparen)) try p.parseBalanced() else try p.parseExpr();
+                if (p.at(.lparen)) try p.parseParens() else try p.parseExpr();
             } else return;
         }
     }
@@ -1490,6 +1658,7 @@ pub const Parser = struct {
                 p.advance();
             } else {
                 try p.parseAliased();
+                if (p.dialect == .clickhouse) try p.parseColumnModifiers();
                 if (p.dialect == .mysql) _ = p.skipAny(&.{ .ASC, .DESC });
             }
             if (!p.skip(.comma)) break;
@@ -1573,6 +1742,7 @@ pub const Parser = struct {
                 condition = if (p.dialect == .mysql or p.dialect == .sqlite) .optional else .none;
             } else if (p.skipWord(.INNER)) {
                 if (p.dialect == .mysql) condition = .optional;
+                if (p.dialect == .clickhouse) while (p.skipAny(&.{ .ANY, .ALL, .ASOF, .SEMI, .ANTI })) {};
             } else if (p.skipAny(&.{ .LEFT, .RIGHT }) or (p.dialect != .mysql and p.skipWord(.FULL))) {
                 _ = p.skipWord(.OUTER);
                 if (p.dialect == .clickhouse) while (p.skipAny(&.{ .ANY, .ALL, .ASOF, .SEMI, .ANTI, .OUTER })) {};
@@ -1603,8 +1773,9 @@ pub const Parser = struct {
             return true;
         }
         if (!p.skipWord(.USING)) return false;
-        if (p.dialect == .clickhouse and !p.at(.lparen)) {
-            try p.parseExprs();
+        if (p.dialect == .clickhouse) {
+            // USING a, b or USING (a, b AS c)
+            if (p.at(.lparen)) try p.parseParens() else try p.parseExprs();
         } else try p.parseNames();
         if (p.dialect == .postgres and p.skipWord(.AS)) try p.expectName("an alias");
         return true;
@@ -1619,10 +1790,12 @@ pub const Parser = struct {
         var is_hole = false;
         if (p.tok.kind == .lparen) {
             p.advance();
-            if (p.startsSubquery()) {
+            // MariaDB has VALUES without ROW.
+            const is_values = p.dialect == .mysql and p.tok.keyword == .VALUES and p.peek().kind == .lparen;
+            if (is_values or p.startsSubquery()) {
                 try p.parseQuery();
             } else {
-                takes_alias = p.dialect != .mysql;
+                takes_alias = p.dialect != .mysql or p.tok.kind == .hole;
                 if (p.dialect == .postgres) {
                     const is_join = p.tok.kind == .hole or p.tok.kind == .lparen;
                     try p.parseTable();
@@ -1631,13 +1804,19 @@ pub const Parser = struct {
                 } else try p.parseTables();
             }
             try p.expect(.rparen, ")");
+        } else if (p.dialect == .mysql and p.tok.kind == .lbrace and p.atText(p.peek(), "OJ")) {
+            // {OJ a LEFT JOIN b ON ...}
+            p.advance();
+            p.advance();
+            try p.parseJoined();
+            return p.expect(.rbrace, "}");
         } else if (lateral and p.dialect == .mysql) {
             return p.fail("a subquery");
         } else if (p.dialect == .postgres and p.skipWords(.ROWS, .FROM)) {
-            try p.parseBalanced();
+            try p.parseRowsFrom();
             if (p.skipWord(.WITH)) try p.expectWord(.ORDINALITY);
         } else {
-            if (p.dialect == .postgres and !lateral) _ = p.skipWord(.ONLY);
+            const is_only = p.dialect == .postgres and !lateral and p.skipWord(.ONLY);
             const keyword = p.tok.keyword;
             is_hole = p.tok.kind == .hole;
             // Names of functions that are otherwise reserved.
@@ -1656,8 +1835,14 @@ pub const Parser = struct {
                 } else try p.parseCallArgs(.none);
                 if (p.dialect == .postgres and p.skipWord(.WITH)) try p.expectWord(.ORDINALITY);
             }
-            if (p.dialect == .postgres) _ = p.skipOperator("*");
-            if (p.dialect == .mysql and p.skipWord(.PARTITION)) try p.parseNames();
+            if (p.dialect == .postgres and !is_only) _ = p.skipOperator("*");
+            if (p.dialect == .mysql) {
+                if (p.skipWord(.PARTITION)) try p.parseNames();
+            }
+        }
+        if (p.dialect == .mysql) {
+            if (p.tok.keyword == .FOR and p.atText(p.peek(), "SYSTEM_TIME")) try p.parseSystemTime();
+            try p.parsePortion();
         }
         if (p.dialect == .clickhouse) _ = p.skipWord(.FINAL);
         if (!takes_alias) return;
@@ -1672,8 +1857,8 @@ pub const Parser = struct {
         switch (p.dialect) {
             .postgres => if (p.skipWord(.TABLESAMPLE)) {
                 try p.expectName("a sampling method");
-                try p.parseBalanced();
-                if (p.skipWord(.REPEATABLE)) try p.parseBalanced();
+                try p.parseParens();
+                if (p.skipWord(.REPEATABLE)) try p.parseParens();
             },
             .sqlite => try p.parseIndexedBy(),
             .mysql => while (p.skipAny(&.{ .USE, .FORCE, .IGNORE })) {
@@ -1696,6 +1881,53 @@ pub const Parser = struct {
     }
 
     /// `(a, b)` after an alias; Postgres also takes `(a int, b text)`.
+    /// The functions of ROWS FROM (f(1) AS (a int), g(2))
+    fn parseRowsFrom(p: *Parser) Error!void {
+        try p.expect(.lparen, "(");
+        while (true) {
+            try p.expectName("a function");
+            try p.parseDotted();
+            if (p.tok.kind == .lparen) try p.parseCallArgs(.none);
+            if (p.skipWord(.AS)) try p.parseAliasColumns();
+            if (!p.skip(.comma)) break;
+        }
+        try p.expect(.rparen, ", or )");
+    }
+
+    /// The time of a versioned table in MariaDB: FOR SYSTEM_TIME AS OF x
+    fn parseSystemTime(p: *Parser) Error!void {
+        p.advance();
+        p.advance();
+        if (p.skipWord(.ALL)) return;
+        if (p.skipWord(.AS)) {
+            try p.expectWord(.OF);
+            return p.parseTimePoint();
+        }
+        const ends_with: Keyword = if (p.skipWord(.BETWEEN)) .AND else if (p.skipWord(.FROM)) .TO else return p.fail("AS OF, BETWEEN, FROM or ALL");
+        try p.parseTimePoint();
+        try p.expectWord(ends_with);
+        try p.parseTimePoint();
+    }
+
+    /// The period that UPDATE and DELETE are limited to in MariaDB
+    fn parsePortion(p: *Parser) Error!void {
+        if (p.tok.keyword != .FOR or !p.atText(p.peek(), "PORTION")) return;
+        p.advance();
+        p.advance();
+        try p.expectWord(.OF);
+        try p.expectName("a period");
+        try p.expectWord(.FROM);
+        try p.parseOperands();
+        try p.expectWord(.TO);
+        try p.parseOperands();
+    }
+
+    fn parseTimePoint(p: *Parser) Error!void {
+        // TIMESTAMP '2026-01-01' is also a value of its own.
+        if (p.tok.keyword == .TRANSACTION or p.tok.keyword == .TIMESTAMP and p.peek().kind != .lparen) p.advance();
+        try p.parseOperands();
+    }
+
     fn parseAliasColumns(p: *Parser) Error!void {
         if (p.dialect == .sqlite) return p.fail("no column names, which SQLite does not take here");
         try p.expect(.lparen, "(");
@@ -1813,7 +2045,7 @@ pub const Parser = struct {
                 _ = p.skipWord(.NOT);
                 p.advance();
                 try p.parseComparison(keyword);
-            } else if (p.dialect == .clickhouse and p.skipWord(.GLOBAL)) {
+            } else if (p.dialect == .clickhouse and (p.peek().keyword == .IN or p.peek().keyword == .NOT) and p.skipWord(.GLOBAL)) {
                 _ = p.skipWord(.NOT);
                 try p.expectWord(.IN);
                 try p.parseIn();
@@ -1976,8 +2208,14 @@ pub const Parser = struct {
                 } else false,
                 .OPERATOR => if (p.dialect == .postgres and p.peek().kind == .lparen) blk: {
                     // a OPERATOR(pg_catalog.=) b
-                    p.advance();
-                    while (p.tok.kind != .rparen and p.tok.kind != .end) p.advance();
+                    var tok = p.after(p.peek());
+                    while (tok.kind == .word or tok.kind == .quoted or tok.kind == .hole) {
+                        const dot = p.after(tok);
+                        if (dot.kind != .dot) break;
+                        tok = p.after(dot);
+                    }
+                    if (tok.kind != .operator and tok.kind != .hole or p.after(tok).kind != .rparen) break :blk false;
+                    p.tok = p.after(tok);
                     break :blk true;
                 } else false,
                 else => false,
@@ -2022,6 +2260,7 @@ pub const Parser = struct {
                 '-', '+', '~' => true,
                 '!' => p.dialect != .sqlite,
                 '@', '|', '#' => p.dialect == .postgres,
+                '?' => p.dialect == .postgres and op.len > 1,
                 else => false,
             };
             if (!is_prefix or (op.len > 1 and p.dialect != .postgres)) return p.fail("a value");
@@ -2057,11 +2296,19 @@ pub const Parser = struct {
                 try p.parseSubscripts();
             },
             .dot => {
+                // @@global.component.name
+                if (p.dialect == .mysql and first.kind == .param) {
+                    p.advance();
+                    try p.expectName("a name");
+                    continue;
+                }
                 if (!p.is(&.{ .postgres, .clickhouse })) return p.fail("no field access on this value");
                 if (!takes_fields) return p.fail("parentheses around the value before .");
                 p.advance();
                 if (p.skipJsonPath()) continue;
                 if (p.skipOperator("*")) return;
+                // From the end of a tuple: (1, 2).-1
+                if (p.dialect == .clickhouse) _ = p.skipOperator("-");
                 switch (p.tok.kind) {
                     .word, .quoted, .hole, .number => p.advance(),
                     else => return p.fail("a field name"),
@@ -2140,7 +2387,7 @@ pub const Parser = struct {
             .string => {
                 p.advance();
                 // Adjacent strings are one; Postgres wants them on separate lines.
-                while (p.tok.kind == .string and p.is(&.{ .postgres, .mysql })) {
+                while (p.is(&.{ .postgres, .mysql }) and (p.tok.kind == .string or p.atDoubleQuoted())) {
                     if (p.dialect == .postgres and !p.followsNewline()) return;
                     p.advance();
                 }
@@ -2160,12 +2407,17 @@ pub const Parser = struct {
                 return p.expect(.rparen, ", or )");
             },
             .lbracket, .lbrace => {
-                // ClickHouse arrays, maps and {name:Type} parameters
-                if (p.dialect == .clickhouse) return p.parseBalanced();
-                return p.fail("a value");
+                if (p.dialect != .clickhouse) return p.fail("a value");
+                return p.parseCollection();
             },
             .quoted, .hole => {
+                // "a" 'b' is a name and its alias, or one string in MySQL.
+                const is_text = p.atDoubleQuoted();
                 p.advance();
+                if (is_text and (p.atDoubleQuoted() or p.tok.kind == .string)) {
+                    while (p.atDoubleQuoted() or p.tok.kind == .string) p.advance();
+                    return;
+                }
                 return p.parseReference(.none);
             },
             .word => {},
@@ -2207,7 +2459,7 @@ pub const Parser = struct {
                 } else try p.parseExpr();
                 return p.expect(.rparen, ")");
             },
-            .MATCH => if (calls and p.dialect == .mysql) return p.parseMatch(),
+            .MATCH => if (p.dialect == .mysql) return p.parseMatch(),
             .BINARY => if (p.dialect == .mysql) {
                 p.advance();
                 return p.parseOperand();
@@ -2217,6 +2469,13 @@ pub const Parser = struct {
                 p.advance();
                 try p.parseBalanced();
                 return p.parseCallTail();
+            },
+            .JSON => if (calls and p.dialect == .postgres) return p.parseJson(),
+            // COLLATION FOR (a)
+            .COLLATION => if (p.dialect == .postgres and next.keyword == .FOR) {
+                p.advance();
+                p.advance();
+                return p.parseParens();
             },
             .ROW => if (calls) {
                 p.advance();
@@ -2247,11 +2506,62 @@ pub const Parser = struct {
     }
 
     /// A column, a function call, or a typed literal such as DATE '2020-01-01'.
+    /// Arrays, maps and {name:Type} parameters of ClickHouse
+    fn parseCollection(p: *Parser) Error!void {
+        if (p.skip(.lbracket)) {
+            if (p.skip(.rbracket)) return;
+            while (true) {
+                try p.parseAliased();
+                try p.parseColumnModifiers();
+                if (!p.skip(.comma)) break;
+            }
+            return p.expect(.rbracket, ", or ]");
+        }
+        // `:name` without a space is read as one parameter.
+        const second = p.after(p.peek()).kind;
+        if (p.peek().kind == .word and (second == .colon or second == .param)) return p.parseBalanced();
+        p.advance();
+        if (!p.takes_maps and p.tok.kind != .hole and p.tok.kind != .param) return p.fail("a name, as in {name:Type}");
+        if (p.skip(.rbrace)) return;
+        while (true) {
+            const is_hole = p.tok.kind == .hole;
+            try p.parseExpr();
+            if (p.tok.kind == .param and p.tokText()[0] == ':') {
+                while (p.tok.kind != .comma and p.tok.kind != .rbrace and p.tok.kind != .end) try p.parseBalanced();
+            } else if (!is_hole or p.at(.colon)) {
+                try p.expect(.colon, "a colon");
+                try p.parseExpr();
+            }
+            if (!p.skip(.comma)) break;
+        }
+        try p.expect(.rbrace, ", or }");
+    }
+
+    /// In MySQL, "text" is a string unless the mode says otherwise.
+    fn atDoubleQuoted(p: *const Parser) bool {
+        return p.dialect == .mysql and p.tok.kind == .quoted and p.sql[p.tok.start] == '"';
+    }
+
+    /// JSON('{}' FORMAT JSON WITH UNIQUE KEYS)
+    fn parseJson(p: *Parser) Error!void {
+        p.advance();
+        p.advance();
+        try p.parseExpr();
+        if (p.skipWords(.FORMAT, .JSON) and p.skipText("ENCODING")) try p.expectName("an encoding");
+        if (p.skipWords(.WITH, .UNIQUE) or p.skipWords(.WITHOUT, .UNIQUE)) _ = p.skipWord(.KEYS);
+        try p.expect(.rparen, ")");
+    }
+
     fn parseNamed(p: *Parser) Error!void {
         const name = p.tok;
         const keyword = name.keyword;
+        // NEXT VALUE FOR sequence, only in MariaDB
+        if (p.dialect == .mysql and p.peek().keyword == .VALUE and p.after(p.peek()).keyword == .FOR and (keyword == .NEXT or p.atText(name, "PREVIOUS"))) {
+            for (0..3) |_| p.advance();
+            return p.parseTableName();
+        }
         p.advance();
-        if (p.tok.kind == .string) {
+        if (p.tok.kind == .string or p.atDoubleQuoted()) {
             switch (p.dialect) {
                 .postgres => return p.advance(),
                 .mysql, .clickhouse => switch (keyword) {
@@ -2262,7 +2572,7 @@ pub const Parser = struct {
             }
         }
         // _utf8mb4 0x41
-        if (p.dialect == .mysql and keyword == .none and p.sql[name.start] == '_' and (p.tok.kind == .string or p.tok.kind == .number)) {
+        if (p.dialect == .mysql and keyword == .none and p.sql[name.start] == '_' and (p.tok.kind == .string or p.tok.kind == .number or p.atDoubleQuoted())) {
             return p.parsePrimary();
         }
         if (p.dialect == .postgres) switch (keyword) {
@@ -2331,7 +2641,8 @@ pub const Parser = struct {
             try p.parseExpr();
             try p.expect(.rparen, ")");
         }
-        if (p.skipWords(.IGNORE, .NULLS) or p.skipWords(.RESPECT, .NULLS) or p.skipWords(.FROM, .FIRST) or p.skipWords(.FROM, .LAST)) {}
+        if (p.dialect == .mysql and (p.skipWords(.FROM, .FIRST) or p.skipWords(.FROM, .LAST))) {}
+        if (p.skipWords(.IGNORE, .NULLS) or p.skipWords(.RESPECT, .NULLS)) {}
         if (!p.skipWord(.OVER)) return;
         if (p.tok.kind == .lparen) return p.parseWindow();
         return p.expectName("a window");
@@ -2359,10 +2670,15 @@ pub const Parser = struct {
                 break;
             }
             if (p.dialect == .clickhouse and p.tok.keyword == .ALL and p.tok.end < p.sql.len and p.peek().kind != .lparen) p.advance() else try p.parseExpr();
+            if (p.dialect == .clickhouse) try p.parseColumnModifiers();
             if (p.dialect == .postgres and (p.skipOperator("=>") or p.skipOperator(":="))) {
                 try p.parseExpr();
             } else if (p.dialect == .clickhouse and p.skipWord(.AS)) {
                 try p.expectLabel();
+            } else if (p.dialect == .mysql and p.skipWord(.AS)) {
+                // WEIGHT_STRING(a AS CHAR(5)), COLUMN_GET(a, 'b' AS INT) or, for
+                // a loadable function, the name of the argument
+                if (p.tok.kind == .word and !cast_types.contains(p.tok.keyword)) try p.expectLabel() else try p.parseType();
             }
             if (!p.skip(.comma)) break;
         }
@@ -2370,11 +2686,13 @@ pub const Parser = struct {
         const sorts = p.dialect != .mysql or function == .GROUP_CONCAT or function == .JSON_ARRAYAGG;
         if (sorts and p.skipWords(.ORDER, .BY)) try p.parseOrderItems();
         if (p.dialect == .mysql) {
-            if (p.skipWord(.SEPARATOR)) {
-                if (p.tok.kind != .string and p.tok.kind != .param) return p.fail("a string");
-                p.advance();
+            if (p.skipWord(.SEPARATOR)) try p.parseText();
+            // MariaDB
+            if (sorts and p.skipWord(.LIMIT)) {
+                try p.parseCount();
+                if (p.skipWord(.OFFSET) or p.skip(.comma)) try p.parseCount();
             }
-            if (p.skipWord(.USING)) try p.expectLabel();
+            if (p.skipWord(.USING) and !p.skipWord(.BINARY)) try p.expectLabel();
         }
         try p.expect(.rparen, ", or )");
     }
@@ -2467,7 +2785,10 @@ pub const Parser = struct {
             .mysql, .clickhouse => {
                 const is_interval = switch (next.kind) {
                     .number, .string, .param, .quoted, .hole => true,
-                    .word => next.keyword == .none or next.keyword == .CAST or next.keyword == .CASE,
+                    .word => switch (next.keyword) {
+                        .none, .CAST, .CASE, .NULL => true,
+                        else => p.isCallable(next.keyword) and p.after(next).kind == .lparen,
+                    },
                     // Otherwise a function call, or a name and a minus.
                     .lparen => blk: {
                         var end = p.*;
@@ -2478,7 +2799,7 @@ pub const Parser = struct {
                     .operator => blk: {
                         var end = p.*;
                         end.tok = p.after(p.after(next));
-                        break :blk p.sql[next.start] == '-' and end.skipUnit();
+                        break :blk (p.sql[next.start] == '-' or p.sql[next.start] == '+') and end.skipUnit();
                     },
                     else => false,
                 };
@@ -2553,7 +2874,11 @@ pub const Parser = struct {
     /// MATCH (a, b) AGAINST ('x' IN BOOLEAN MODE)
     fn parseMatch(p: *Parser) Error!void {
         p.advance();
-        try p.parseParens();
+        if (p.at(.lparen)) try p.parseParens() else while (true) {
+            try p.expectName("a column name");
+            try p.parseDotted();
+            if (!p.skip(.comma)) break;
+        }
         try p.expectWord(.AGAINST);
         try p.expect(.lparen, "(");
         try p.parseOperands();
@@ -2605,13 +2930,6 @@ pub const Parser = struct {
     pub fn parseType(p: *Parser) Error!void {
         if (p.dialect == .postgres) _ = p.skipWord(.SETOF);
         const keyword = p.tok.keyword;
-        if (p.dialect == .mysql and keyword == .CHAR and p.peek().keyword == .CHARACTER) {
-            // CHAR CHARACTER SET utf8mb4
-            p.advance();
-            p.advance();
-            try p.expectWord(.SET);
-            return p.expectLabel();
-        }
         if (p.dialect == .mysql and p.tok.kind == .word and !cast_types.contains(keyword)) {
             return p.fail("a type that MySQL can cast to, such as CHAR, SIGNED, DECIMAL or DATETIME");
         }
@@ -2619,7 +2937,8 @@ pub const Parser = struct {
             .BINARY, .CHARACTER, .INTERVAL, .UNSIGNED, .SET => true,
             else => false,
         });
-        if (!is_word and p.tok.kind != .quoted and p.tok.kind != .hole) return p.fail("a type");
+        const is_name = p.tok.kind == .quoted or p.dialect == .sqlite and p.tok.kind == .string;
+        if (!is_word and !is_name and p.tok.kind != .hole) return p.fail("a type");
         p.advance();
         try p.parseDotted();
         // SQLite takes any number of words.
@@ -2627,7 +2946,8 @@ pub const Parser = struct {
         switch (keyword) {
             .DOUBLE => _ = p.skipWord(.PRECISION),
             .CHARACTER, .CHAR, .BIT, .VARCHAR, .NCHAR, .NATIONAL => {
-                while (p.skipAny(&.{ .CHARACTER, .CHAR, .VARYING, .VARCHAR })) {}
+                // CHAR CHARACTER SET utf8mb4
+                while (p.peek().keyword != .SET and p.skipAny(&.{ .CHARACTER, .CHAR, .VARYING, .VARCHAR })) {}
             },
             .SIGNED, .UNSIGNED => if (p.dialect != .postgres and p.skipAny(&.{ .INTEGER, .INT })) {},
             .INTERVAL => if (p.dialect == .postgres) try p.parseIntervalFields(),
@@ -2642,9 +2962,11 @@ pub const Parser = struct {
         }
         if (p.dialect == .mysql) {
             _ = p.skipAny(&.{ .UNSIGNED, .SIGNED });
-            if (p.skipWord(.CHARACTER)) {
-                try p.expectWord(.SET);
-                p.advance();
+            while (true) {
+                if (p.skipWords(.CHARACTER, .SET) or p.skipWords(.CHAR, .SET) or p.skipText("CHARSET") or p.skipWord(.COLLATE)) {
+                    if (p.tok.kind != .word and p.tok.kind != .quoted and p.tok.kind != .string and p.tok.kind != .hole) return p.fail("a name");
+                    p.advance();
+                } else if (!p.skipWord(.BINARY) and !p.skipText("ASCII") and !p.skipText("UNICODE")) break;
             }
             _ = p.skipWord(.ARRAY);
         }
@@ -2850,6 +3172,402 @@ test "what other dialects have" {
     });
 }
 
+test "queries of Postgres" {
+    try expectValid(&.{.postgres}, &.{
+        "SELECT a INTO TEMPORARY TABLE x FROM t",
+        "SELECT a INTO x FROM t",
+        "SELECT 1 FROM t WHERE a IS NFC NORMALIZED AND b IS NOT NORMALIZED",
+        "SELECT 1 FROM t WHERE a IS JSON OBJECT WITH UNIQUE KEYS OR b IS NOT JSON",
+        "SELECT 1 FROM t WHERE a IS DOCUMENT",
+        "SELECT a OPERATOR(pg_catalog.+) b, a SIMILAR TO 'x' ESCAPE '\\', (a, b) OVERLAPS (c, d) FROM t",
+        "SELECT 1 FROM t WHERE a NOT SIMILAR TO 'x' OR a NOT ILIKE ANY (ARRAY['x'])",
+        "SELECT 'a'",
+        "SELECT ROW(1, 2), ROW(), TREAT(a AS int), ARRAY(SELECT 1), a[1:2], a[:], b'01', x'1F', n'x' FROM t",
+        "SELECT TRIM(LEADING 'x' FROM a), TRIM(BOTH FROM a), OVERLAY(a PLACING 'x' FROM 1 FOR 2), POSITION('x' IN a) FROM t",
+        "SELECT TIMESTAMP WITH TIME ZONE '2020-01-01', INTERVAL(3) '1', INTERVAL '1' DAY TO SECOND (3), time without time zone '1:00'",
+        "SELECT * FROM t TABLESAMPLE bernoulli (10) REPEATABLE (1)",
+        "SELECT * FROM (a JOIN b ON true) AS x, LATERAL f(1) WITH ORDINALITY",
+        "SELECT * FROM ROWS FROM (f(1) AS (a int), g(2)) AS x",
+        "SELECT * FROM f(1) AS x (a int, b text)",
+        "SELECT * FROM (VALUES (1, 2), (3, 4)) AS v (a, b)",
+        "SELECT * FROM a NATURAL LEFT JOIN b JOIN c USING (x) AS j",
+        "SELECT 1 FROM t FOR NO KEY UPDATE OF t, s.u NOWAIT FOR KEY SHARE",
+        "SELECT 1 FROM t FOR SHARE",
+        "SELECT a FROM t ORDER BY a USING <, b NULLS FIRST OFFSET 1 ROWS FETCH NEXT ROW WITH TIES",
+        "SELECT sum(a) OVER (ROWS 1 PRECEDING EXCLUDE CURRENT ROW), sum(a) OVER (w GROUPS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING EXCLUDE NO OTHERS) FROM t WINDOW w AS (PARTITION BY a)",
+        "SELECT a FROM t GROUP BY DISTINCT ROLLUP (a, b), CUBE (c)",
+        "SELECT a = ANY (SELECT 1), a <> ALL (ARRAY[1]), a IS NOT UNKNOWN FROM t",
+        "WITH a AS NOT MATERIALIZED (SELECT 1), b AS MATERIALIZED (SELECT 2) SELECT 1",
+        "WITH RECURSIVE a (x) AS (SELECT 1 UNION ALL SELECT x FROM a) SEARCH DEPTH FIRST BY x SET y CYCLE x SET c TO true DEFAULT false USING p SELECT * FROM a",
+        "(SELECT 1) UNION (SELECT 2 LIMIT 1) ORDER BY 1",
+        "SELECT 1 EXCEPT ALL SELECT 2 INTERSECT DISTINCT SELECT 3",
+        "TABLE t",
+        "INSERT INTO t AS x (a, b.c, d[1]) OVERRIDING SYSTEM VALUE SELECT 1, 2, 3",
+        "INSERT INTO t VALUES (1) ON CONFLICT ON CONSTRAINT c DO UPDATE SET a = 1 WHERE b",
+        "INSERT INTO t DEFAULT VALUES RETURNING WITH (OLD AS o, NEW AS n) o.a, n.a AS b",
+        "DELETE FROM ONLY t AS x USING u, v WHERE x.a = u.a",
+        "MERGE INTO t AS a USING (SELECT 1) AS b ON a.x = b.x WHEN NOT MATCHED BY SOURCE AND a.y THEN UPDATE SET c = 1 WHEN NOT MATCHED BY TARGET THEN INSERT (a) OVERRIDING USER VALUE VALUES (1) WHEN MATCHED THEN DO NOTHING RETURNING merge_action()",
+        "MERGE INTO t USING s ON true WHEN NOT MATCHED THEN INSERT DEFAULT VALUES",
+        "EXPLAIN (ANALYZE, FORMAT json) SELECT 1",
+        "EXPLAIN ANALYZE VERBOSE SELECT 1",
+        "SELECT json_object('a': 1, 'b' VALUE 2 ABSENT ON NULL RETURNING text), json_array(1, 2 NULL ON NULL)",
+        "SELECT x.* , (y).z, (y).*, -a ^ 2, NOT a, a IS DISTINCT FROM b, a AT LOCAL, a COLLATE \"C\" FROM x",
+        "SELECT a NOTNULL, b ISNULL, a || b || c, @ a, |/ 4, a # b, a & b FROM t",
+        "SELECT E'a\\nb', U&'\\0061', 1_000, 0x1F, 1.5e-3, .5, 'a'",
+        "SELECT count(DISTINCT a ORDER BY b), f(VARIADIC a), f(a => 1, b := 2), f() FILTER (WHERE true) FROM t",
+        "SELECT JSON('{}' FORMAT JSON ENCODING UTF8 WITH UNIQUE KEYS), COLLATION FOR (a), U&'d!0061' UESCAPE '!' FROM t",
+        "SELECT count(*) FILTER (WHERE a > 1) OVER (PARTITION BY b ORDER BY c ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE TIES) FROM t",
+        "WITH RECURSIVE r (a, b) AS (SELECT 1, 2 UNION ALL SELECT a + 1, b FROM r WHERE a < 3) SEARCH DEPTH FIRST BY a SET o CYCLE a, b SET c TO true DEFAULT false USING p SELECT * FROM r",
+        "WITH RECURSIVE r (a) AS (SELECT 1 UNION ALL SELECT a + 1 FROM r WHERE a < 3) SEARCH BREADTH FIRST BY a SET o SELECT * FROM r",
+        "UPDATE t SET (a, b) = (1, DEFAULT), (c, d) = ROW(1, 2), e[1].f = 3 WHERE g = 1 RETURNING WITH (OLD AS o, NEW AS n) o.a, n.a",
+        "DELETE FROM ONLY t AS x USING u WHERE x.a = u.a RETURNING *",
+        "MERGE INTO t USING (u JOIN v ON u.a = v.a) ON t.a = u.a WHEN MATCHED AND u.b THEN UPDATE SET a = 1 WHEN NOT MATCHED BY SOURCE THEN DELETE WHEN NOT MATCHED THEN INSERT (a) VALUES (1)",
+        "SELECT a FROM t OFFSET 1 ROWS FETCH NEXT ROW ONLY",
+        "SELECT a FROM t ORDER BY a FETCH FIRST (1 + 2) ROWS WITH TIES",
+        "SELECT a IS DISTINCT FROM b, a IS NOT UNKNOWN, a BETWEEN SYMMETRIC 1 AND 2, @ -5, |/ 25, ~1, a @> b, a -> 'b' ->> 'c' FROM t",
+        "SELECT (a).b.c, (a).*, (f(1)).x, a[1].b, $1::int FROM t",
+        "SELECT ?- '((1,1),(2,2))'::lseg",
+        "(SELECT 1 ORDER BY 1 LIMIT 1) UNION ALL (SELECT 2) INTERSECT SELECT 3 ORDER BY 1",
+        "SELECT 1 EXCEPT DISTINCT SELECT 2",
+        "SELECT a FROM t FOR NO KEY UPDATE OF t NOWAIT",
+        "SELECT a FROM t GROUP BY ALL",
+        "SELECT a FROM t GROUP BY ALL a, b",
+        "SELECT a FROM t FOR UPDATE LIMIT 1 OFFSET 2",
+        "SELECT * FROM current_date, XMLTABLE('/a' PASSING b COLUMNS c int PATH 'c') AS x",
+        "SELECT xmlelement(NAME a, xmlattributes(b AS c), 'x'), xmlforest(a AS b), current_date, f(VARIADIC a), f(a => 1, b := 2) FROM t",
+    });
+    try expectInvalid(&.{.postgres}, &.{
+        .{ "EXPLAIN ANALYZE^", "a statement to explain" },
+        .{ "EXPLAIN ^EXPLAIN SELECT 1", "a statement to explain" },
+        .{ "SELECT JSON('{}' FORMAT JSON ^ENCODIN UTF8)", ")" },
+        .{ "SELECT U&'x' UESCAPE ^1", "a string" },
+        .{ "SELECT a FROM t FETCH ^LAST 1 ROW ONLY", "FIRST or NEXT" },
+        .{ "SELECT a FROM t FETCH FIRST 1 ^ROWZ ONLY", "ROWS" },
+        .{ "SELECT a FROM t FETCH FIRST 1 ROWS^", "ONLY or WITH TIES" },
+        .{ "WITH RECURSIVE r AS (SELECT 1) SEARCH ^WIDTH FIRST BY a SET o SELECT 1", "DEPTH or BREADTH" },
+        .{ "WITH RECURSIVE r AS (SELECT 1) CYCLE a SET c ^SELECT 1", "USING" },
+        .{ "SELECT * FROM ONLY t ^*", "the end of the statement" },
+        .{ "SELECT * FROM ROWS FROM (^)", "a function" },
+        .{ "SELECT * FROM t TABLESAMPLE bernoulli ^REPEATABLE (1)", "(" },
+        .{ "UPDATE t SET (a, b) = (1, ^)", "a value" },
+        .{ "UPDATE t SET (a, b ^= (1, 2)", ")" },
+        .{ "UPDATE t SET a = 1 WHERE CURRENT OF ^", "a cursor name" },
+        .{ "DELETE FROM t RETURNING WITH (^FOO AS o) a", "OLD or NEW" },
+        .{ "SELECT a IS NOT ^5", "NULL, TRUE, FALSE or DISTINCT FROM" },
+        .{ "SELECT a FROM t WHERE a = ^ANY 1", "a value" },
+        .{ "SELECT (1, 2^", ", or )" },
+        .{ "SELECT 1, 2^)", "the end of the statement" },
+        .{ "SELECT CASE WHEN a THEN 1 ^FROM t", "END" },
+        .{ "SELECT a ORDER BY a NULLS ^LATS", "FIRST or LAST" },
+        .{ "MERGE INTO t USING u ON true WHEN MATCHED THEN ^SELECT 1", "UPDATE, DELETE or DO NOTHING" },
+        .{ "MERGE INTO t USING u ON true^", "WHEN" },
+        .{ "SELECT sum(a) OVER (ROWS 1^) FROM t", "PRECEDING or FOLLOWING" },
+        .{ "SELECT 1 FROM t GROUP BY ROLLUP (a, ^)", "a value" },
+        .{ "SELECT a[1^", "]" },
+        .{ "SELECT f(VARIADIC^)", "a value" },
+        .{ "SELECT 1 + ^)", "a value" },
+        .{ "SELECT f(1, ^)", "a value" },
+    });
+}
+
+test "queries of MySQL" {
+    try expectValid(&.{.mysql}, &.{
+        "SELECT a INTO OUTFILE '/x' FIELDS TERMINATED BY ',' FROM t",
+        "SELECT a, b INTO @a, @b FROM t",
+        "SELECT a FROM t INTO DUMPFILE '/x'",
+        "SELECT 1 FROM t WHERE a SOUNDS LIKE b AND c MEMBER OF ('[1]') OR d RLIKE 'x' OR e NOT REGEXP 'x'",
+        "SELECT ROW(1, 2) = ROW(a, b), b'01', N'x', 0x1F, _utf8mb4'x' COLLATE utf8mb4_bin, a XOR b, !a, a && b, a || b, ~a, a ^ b, a << 2 FROM t",
+        "SELECT DATE '2020-01-01', TIME '1:00', TIMESTAMP '2020-01-01', INTERVAL 1 DAY + a, a + INTERVAL 1 DAY_HOUR FROM t",
+        "SELECT CONVERT(a, CHAR(5)), CONVERT(a, SIGNED INTEGER), CAST(a AS CHAR CHARACTER SET utf8mb4), CAST(a AS JSON ARRAY) FROM t",
+        "SELECT 'a' 'b', \"a\" 'b', a AS 'x', b AS \"y\", c 'z' FROM t",
+        "SELECT STRAIGHT_JOIN 1 FROM a STRAIGHT_JOIN b ON a.x = b.x NATURAL LEFT JOIN c",
+        "SELECT * FROM a INNER JOIN b RIGHT JOIN c ON true",
+        "SELECT * FROM (a, b) LEFT JOIN c ON true",
+        "SELECT * FROM {OJ a LEFT OUTER JOIN b ON true}",
+        "SELECT * FROM JSON_TABLE('[]', '$[*]' COLUMNS (a INT PATH '$.a', n FOR ORDINALITY)) AS j",
+        "SELECT MATCH (a, b) AGAINST ('x' IN NATURAL LANGUAGE MODE WITH QUERY EXPANSION), MATCH a AGAINST ('x' WITH QUERY EXPANSION) FROM t",
+        "SELECT a FROM t GROUP BY a WITH ROLLUP LIMIT 1, 2 LOCK IN SHARE MODE",
+        "SELECT 1 FROM t FOR SHARE OF t NOWAIT",
+        "SELECT 1 FROM t FOR UPDATE OF t, u SKIP LOCKED",
+        "SELECT EXTRACT(DAY_HOUR FROM a), TRIM(TRAILING 'x' FROM a), SUBSTRING(a, 1, 2), GROUP_CONCAT(a, b SEPARATOR '-'), COUNT(DISTINCT a, b), CHAR(65 USING utf8mb4) FROM t",
+        "SELECT a->>'$.x', b->'$.y', @a := 1, @@session.x, ? FROM t",
+        "SELECT 1 FROM DUAL WHERE EXISTS (TABLE t) OR a = ANY (SELECT 1)",
+        "SELECT nth_value(a, 2) FROM FIRST RESPECT NULLS OVER w FROM t WINDOW w AS (ORDER BY a RANGE INTERVAL 1 DAY PRECEDING)",
+        "VALUES ROW(1, 2), ROW(3, 4) ORDER BY 1",
+        "TABLE t ORDER BY a LIMIT 1",
+        "(SELECT 1 LIMIT 1) UNION DISTINCT (SELECT 2) LIMIT 1",
+        "SELECT 1 INTERSECT SELECT 2 EXCEPT ALL SELECT 3",
+        "INSERT LOW_PRIORITY INTO t PARTITION (p) VALUES (1, DEFAULT), () AS n (a, b) ON DUPLICATE KEY UPDATE a = n.a",
+        "INSERT t (a) VALUE (1)",
+        "INSERT INTO t () VALUES ()",
+        "INSERT INTO t SET a = DEFAULT, b = 1 AS n",
+        "REPLACE INTO t (a) SELECT 1",
+        "REPLACE DELAYED t SET a = 1",
+        "UPDATE LOW_PRIORITY IGNORE a, b SET a.x = 1, b.y = DEFAULT WHERE a.z = b.z",
+        "UPDATE t SET a = 1 ORDER BY b LIMIT 1",
+        "DELETE LOW_PRIORITY QUICK IGNORE FROM t PARTITION (p) WHERE a ORDER BY b LIMIT 1",
+        "DELETE FROM a.*, b USING a JOIN b ON true WHERE a.x",
+        "DELETE a.*, d.b.* FROM a, d.b",
+        "WITH a AS (SELECT 1) UPDATE t SET b = 1",
+        "WITH a AS (SELECT 1) DELETE FROM t",
+        "EXPLAIN FORMAT = JSON SELECT 1",
+        "EXPLAIN ANALYZE SELECT 1",
+        "SELECT CASE WHEN a THEN b END, a IS NOT UNKNOWN, a NOT BETWEEN 1 AND 2, a NOT LIKE 'x' ESCAPE '|', a MOD 2, BINARY a, a DIV b FROM t",
+        "EXPLAIN FORMAT = JSON INTO @x SELECT 1",
+        "EXPLAIN FORMAT = TREE FOR SCHEMA d SELECT 1",
+        "EXPLAIN FOR CONNECTION 5",
+        "SELECT a INTO OUTFILE 'f' CHARACTER SET utf8mb4 FIELDS TERMINATED BY ',' OPTIONALLY ENCLOSED BY 'x' ESCAPED BY '\\\\' LINES STARTING BY 'y' TERMINATED BY '\\n' FROM t",
+        "SELECT a INTO DUMPFILE 'f' FROM t",
+        "SELECT a, b FROM t LIMIT 1 INTO @a, @b",
+        "SELECT * FROM {OJ a LEFT JOIN b ON a.a = b.a} WHERE a.a = 1",
+        "SELECT \"a\" \"b\" 'c', _latin1 'x', _utf8mb4 X'41', DATE '2020-01-01', INTERVAL 1 DAY + a FROM t",
+        "SELECT MATCH (a, b) AGAINST ('x' IN BOOLEAN MODE), MATCH (a) AGAINST ('x' WITH QUERY EXPANSION) FROM t",
+        "SELECT GROUP_CONCAT(DISTINCT a ORDER BY b DESC SEPARATOR ';'), CONVERT(a USING utf8mb4), CAST(a AS CHAR(5) CHARACTER SET utf8mb4), WEIGHT_STRING(a AS CHAR(5)) FROM t",
+        "SELECT NTH_VALUE(a, 2) FROM FIRST RESPECT NULLS OVER (ORDER BY a) FROM t",
+        "SELECT a FROM t FOR UPDATE OF t SKIP LOCKED",
+        "SELECT a FROM t LOCK IN SHARE MODE",
+        "SELECT @@global.a, @@session.b, @a := 1, a DIV 2, a MOD 2, a XOR b, !a, a <=> b, a REGEXP 'x', a SOUNDS LIKE b, a MEMBER OF ('[1]') FROM t",
+        "SELECT * FROM t PARTITION (p, q) AS x FORCE INDEX FOR JOIN (i)",
+        "SELECT * FROM JSON_TABLE('[1]', '$[*]' COLUMNS (a INT PATH '$' DEFAULT '1' ON EMPTY, NESTED PATH '$.b' COLUMNS (b INT PATH '$'))) AS x",
+        "SELECT a FROM t GROUP BY a WITH ROLLUP HAVING a > 1",
+        "INSERT INTO t (a, b) VALUES (1, DEFAULT) AS n ON DUPLICATE KEY UPDATE a = n.a, b = VALUES(b)",
+        "INSERT INTO t SET a = 1, b = DEFAULT",
+        "REPLACE LOW_PRIORITY INTO t VALUES (1), ()",
+        "UPDATE LOW_PRIORITY IGNORE a JOIN b USING (a) SET a.b = 1, b.b = DEFAULT WHERE a.a = 1",
+        "DELETE QUICK a.*, b FROM a JOIN b ON a.a = b.a WHERE a.b = 1",
+        "DELETE FROM a, b USING a JOIN b ON a.a = b.a",
+        "VALUES ROW(1, 2), ROW(3, 4) ORDER BY 1 LIMIT 1",
+        "(TABLE t) UNION SELECT 1",
+        "SELECT * FROM a, LATERAL (SELECT a.a) AS x, (SELECT 1) AS y (b)",
+    });
+    try expectInvalid(&.{.mysql}, &.{
+        .{ "EXPLAIN FORMAT JSON ^SELECT 1", "the end of the statement" },
+        .{ "EXPLAIN FOR CONNECTION^", "a value" },
+        .{ "SELECT a INTO OUTFILE ^f FROM t", "a string" },
+        .{ "SELECT a INTO @a,  ^FROM t", "a variable" },
+        .{ "SELECT a INTO OUTFILE 'f' FIELDS TERMINATED ^',' FROM t", "BY" },
+        .{ "SELECT * FROM {OJ a JOIN b ON 1 ^WHERE 1", "}" },
+        .{ "SELECT MATCH (a) ^('x') FROM t", "AGAINST" },
+        .{ "SELECT MATCH (a) AGAINST ('x' IN ^BOOL MODE) FROM t", "BOOLEAN MODE or NATURAL LANGUAGE MODE" },
+        .{ "SELECT GROUP_CONCAT(a SEPARATOR ^5) FROM t", "a string" },
+        .{ "SELECT CAST(a AS ^TEXT) FROM t", "a type that MySQL can cast to, such as CHAR, SIGNED, DECIMAL or DATETIME" },
+        .{ "SELECT CONVERT(a ^utf8mb4) FROM t", ", or USING" },
+        .{ "SELECT a IS ^5 FROM t", "NULL, TRUE, FALSE or UNKNOWN" },
+        .{ "SELECT a FROM t LIMIT ^a + 1", "a number or parameter" },
+        .{ "SELECT a FROM t LIMIT 1 ^OFFST 2", "the end of the statement" },
+        .{ "SELECT a FROM t FOR ^DELETE", "UPDATE or SHARE" },
+        .{ "SELECT a FROM t LOCK IN ^SHARED MODE", "SHARE" },
+        .{ "SELECT a FROM (b.c JOIN^) x", "a table name" },
+        .{ "SELECT a FROM t ^FULL OUTER JOIN u ON 1", "LEFT or RIGHT, as MySQL has no FULL JOIN" },
+        .{ "INSERT INTO t (a, ^) VALUES (1)", "a column name" },
+        .{ "INSERT INTO t VALUES (1) ON DUPLICATE ^KYE UPDATE a = 1", "KEY" },
+        .{ "INSERT INTO t ^VALUE1 (1)", "VALUES or SELECT" },
+        .{ "DELETE a, b ^WHERE a.a = 1", "FROM" },
+        .{ "UPDATE t SET a ^1", "=" },
+        .{ "INSERT INTO t VALUES (^, 1)", "a value" },
+        .{ "SELECT * FROM LATERAL ^t", "a subquery" },
+        .{ "SELECT a FROM t FOR UPDATE SKIP ^LOCK", "LOCKED" },
+        .{ "SELECT * FROM f^(1)", "no function in place of a table" },
+    });
+}
+
+test "queries of MariaDB" {
+    try expectValid(&.{.mysql}, &.{
+        "INSERT INTO t VALUES (1) RETURNING a",
+        "DELETE FROM t WHERE a RETURNING b",
+        "REPLACE INTO t VALUES (1) RETURNING a, b",
+        "SELECT * FROM t FOR SYSTEM_TIME AS OF TIMESTAMP '2020-01-01' AS x",
+        "SELECT * FROM t FOR SYSTEM_TIME ALL",
+        "SELECT a FROM t OFFSET 1 ROW FETCH FIRST 2 ROWS ONLY",
+        "SELECT a FROM t LIMIT 5 ROWS EXAMINED 10",
+        "SELECT * FROM t FOR SYSTEM_TIME AS OF TIMESTAMP '2020-01-01'",
+        "SELECT * FROM t FOR SYSTEM_TIME BETWEEN '2020-01-01' AND NOW() AS x",
+        "SELECT * FROM t FOR SYSTEM_TIME FROM '2020-01-01' TO '2021-01-01'",
+        "UPDATE t FOR PORTION OF p FROM '2020-01-01' TO '2021-01-01' SET a = 1",
+        "DELETE FROM t FOR PORTION OF p FROM '2020-01-01' TO '2021-01-01'",
+        "DELETE HISTORY FROM t BEFORE SYSTEM_TIME '2020-01-01'",
+        "DELETE HISTORY FROM t",
+        "INSERT INTO t VALUES (1) RETURNING a, b AS c",
+        "DELETE FROM t WHERE a = 1 RETURNING *",
+        "SELECT NEXT VALUE FOR s, PREVIOUS VALUE FOR d.s",
+        "SELECT a FROM t LIMIT 10 ROWS EXAMINED 100",
+        "SELECT a FROM t LIMIT ROWS EXAMINED 100",
+        "SELECT a FROM t ORDER BY a OFFSET 1 ROW FETCH FIRST 2 ROWS WITH TIES",
+        "SELECT a FROM t FOR UPDATE WAIT 5",
+        "SELECT GROUP_CONCAT(a ORDER BY a SEPARATOR ',' LIMIT 1, 2) FROM t",
+        "WITH RECURSIVE r AS (SELECT 1 AS a UNION SELECT a FROM r) CYCLE a RESTRICT SELECT * FROM r",
+        "SELECT COLUMN_GET(a, 'b' AS INT) FROM t",
+    });
+    try expectInvalid(&.{.mysql}, &.{
+        .{ "SELECT * FROM t FOR SYSTEM_TIME ^SINCE '2020-01-01'", "AS OF, BETWEEN, FROM or ALL" },
+        .{ "SELECT * FROM t FOR SYSTEM_TIME AS ^'2020-01-01'", "OF" },
+        .{ "SELECT * FROM t FOR SYSTEM_TIME BETWEEN 1 ^TO 2", "AND" },
+        .{ "SELECT * FROM t FOR SYSTEM_TIME FROM 1 ^AND 2", "TO" },
+        .{ "UPDATE t FOR PORTION ^p FROM 1 TO 2 SET a = 1", "OF" },
+        .{ "DELETE FROM t FOR PORTION OF p FROM 1 ^AND 2", "TO" },
+        .{ "DELETE HISTORY FROM t BEFORE^", "a value" },
+        .{ "SELECT a FROM t OFFSET 1^", "ROWS" },
+        .{ "SELECT a FROM t LIMIT 1 ^ROWS EXAMIND 5", "the end of the statement" },
+        .{ "SELECT NEXT VALUE FOR^", "a table name" },
+        .{ "WITH RECURSIVE r AS (SELECT 1) CYCLE a ^SELECT 1", "RESTRICT" },
+        .{ "SELECT GROUP_CONCAT(a LIMIT^) FROM t", "a number or parameter" },
+        .{ "SELECT a FROM t FOR UPDATE WAIT^", "a number or parameter" },
+    });
+}
+
+test "queries of SQLite" {
+    try expectValid(&.{.sqlite}, &.{
+        "SELECT a IS NOT b, a IS DISTINCT FROM b, a NOT GLOB 'x', a REGEXP 'x', a NOT IN t, a IN (), a ISNULL, a NOTNULL, x'1F', 0x1F, :a, @a, $a, ?1, ? FROM t",
+        "SELECT 'a' \"b\", a 'x', \"c\", [d], `e` FROM 't' NOT INDEXED",
+        "SELECT CAST(a AS 'x'), a COLLATE NOCASE, a->'x', a->>'$.y', ~a, +a, a % b, a || b FROM t",
+        "SELECT * FROM a NATURAL FULL OUTER JOIN b LEFT JOIN (c, d) USING (x) JOIN (SELECT 1)",
+        "SELECT * FROM a, (b JOIN c), f(1) AS x",
+        "SELECT a FROM t GROUP BY a HAVING b ORDER BY a COLLATE NOCASE ASC NULLS LAST LIMIT 1, 2",
+        "VALUES (1, 2), (3, 4) UNION SELECT 5, 6",
+        "WITH a (b) AS NOT MATERIALIZED (SELECT 1) SELECT 1",
+        "WITH a AS (SELECT 1) INSERT INTO t SELECT * FROM a",
+        "REPLACE INTO t VALUES (1)",
+        "INSERT OR IGNORE INTO main.t AS x (a, b) VALUES (1, 2) ON CONFLICT (a) DO UPDATE SET (a, b) = (1, 2), c = 3 WHERE d ON CONFLICT DO NOTHING RETURNING *, a AS b",
+        "UPDATE OR FAIL t AS x INDEXED BY i SET a = 1, (b, c) = (SELECT 1, 2) FROM u WHERE d RETURNING a",
+        "DELETE FROM main.t AS x NOT INDEXED WHERE a RETURNING *",
+        "UPDATE t SET a = 1 WHERE b ORDER BY c LIMIT 1",
+        "EXPLAIN QUERY PLAN SELECT 1",
+        "EXPLAIN SELECT 1",
+        "SELECT sum(a) FILTER (WHERE b) OVER (w ROWS UNBOUNDED PRECEDING EXCLUDE TIES), group_concat(a, ',' ORDER BY b), count(*) OVER w FROM t WINDOW w AS (PARTITION BY a), x AS (ORDER BY b RANGE BETWEEN 1 PRECEDING AND 2 FOLLOWING)",
+        "SELECT CASE a WHEN 1 THEN 2 END, EXISTS (SELECT 1), (1, 2) = (a, b), NOT a, a LIKE 'x' ESCAPE '|', a MATCH 'x', a BETWEEN 1 AND 2, RAISE(IGNORE) FROM t",
+        "SELECT 1_000, 1e5, .5, 1., NULL, TRUE, CURRENT_TIMESTAMP",
+        "INSERT OR REPLACE INTO t (a) VALUES (1) ON CONFLICT (a) WHERE a > 1 DO UPDATE SET b = excluded.b WHERE b < 1 ON CONFLICT DO NOTHING RETURNING a",
+        "SELECT a FROM t INDEXED BY i WHERE b GLOB 'x*' AND c ISNULL OR d NOTNULL",
+        "SELECT a IS NOT b, a IS 1, CAST(a AS \"my type\"), x'1F', ?1, :a, @b, $c FROM t",
+        "SELECT json_group_array(a ORDER BY b) FILTER (WHERE a) FROM t",
+        "SELECT 1e5, 1.5E-3, .5, 0xFF, 1_000",
+        "WITH a AS MATERIALIZED (SELECT 1), b AS NOT MATERIALIZED (SELECT 2) SELECT * FROM a, b",
+        "SELECT * FROM t LEFT JOIN u ON t.a = u.a NATURAL JOIN b CROSS JOIN a",
+        "UPDATE OR IGNORE t AS x SET (a, b) = (1, 2) FROM u WHERE x.a = u.a RETURNING *",
+        "SELECT sum(a) OVER (w ROWS 1 PRECEDING) FROM t WINDOW w AS (ORDER BY a), v AS (ORDER BY b)",
+        "SELECT 1 UNION VALUES (1), (2)",
+        "VALUES (1, 2), (3, 4)",
+    });
+    try expectInvalid(&.{.sqlite}, &.{
+        .{ "INSERT INTO t (a) VALUES (1) ON CONFLICT (a) DO ^INSERT", "NOTHING or UPDATE" },
+        .{ "INSERT INTO t ^SET a = 1", "VALUES or SELECT" },
+        .{ "INSERT INTO t ^DEFAULT", "VALUES or SELECT" },
+        .{ "SELECT a FROM t FETCH ^FIRST 1 ROWS ONLY", "the end of the statement" },
+        .{ "SELECT a FROM t ^INDEXED i", "the end of the statement" },
+        .{ "SELECT ^1e", "a value" },
+        .{ "SELECT a^::int FROM t", "no :: cast, which this dialect does not have" },
+        .{ "SELECT a FROM t ^GROUP a", "the end of the statement" },
+        .{ "SELECT a FROM t WHERE a IS^", "a value" },
+        .{ "SELECT a FROM t LEFT ^t", "JOIN" },
+        .{ "SELECT a ^NOT 5 FROM t", "the end of the statement" },
+        .{ "SELECT CASE END^", "WHEN" },
+        .{ "SELECT CAST(a ^text)", "AS" },
+        .{ "SELECT a FROM t ORDER BY a ^LIMT 1", "the end of the statement" },
+        .{ "SELECT a FROM t UNION ^ORDER BY a", "SELECT" },
+        .{ "UPDATE t ^a = 1", "SET" },
+        .{ "DELETE ^t", "FROM" },
+        .{ "EXPLAIN ^QUERY SELECT 1", "a statement" },
+        .{ "SELECT a FROM t WHERE ^EXISTS a", "a value" },
+    });
+}
+
+test "queries of ClickHouse" {
+    try expectValid(&.{.clickhouse}, &.{
+        "EXPLAIN AST SELECT 1",
+        "EXPLAIN SYNTAX SELECT 1",
+        "EXPLAIN PIPELINE graph = 1 SELECT 1",
+        "EXPLAIN ESTIMATE SELECT 1",
+        "FROM t SELECT a WHERE b",
+        "SELECT * FROM t SAMPLE 1 / 10 OFFSET 1 / 2",
+        "SELECT * FROM t FINAL SAMPLE 0.1",
+        "SELECT * REPLACE (a + 1 AS a), * APPLY (sum), COLUMNS('x') EXCEPT b, t.* EXCEPT (a) FROM t",
+        "SELECT * EXCEPT STRICT a FROM t",
+        "SELECT * APPLY toString FROM t",
+        "SELECT a ILIKE 'x', a NOT ILIKE 'x', a GLOBAL IN (1), a GLOBAL NOT IN (SELECT 1), a IS NOT DISTINCT FROM b, a ? b : c, a == b FROM t",
+        "SELECT a GLOBAL NOT IN u FROM t",
+        "SELECT a FROM t ORDER BY a WITH FILL FROM 1 TO 10 STEP 2 INTERPOLATE (b AS b + 1)",
+        "SELECT a FROM t ORDER BY ALL",
+        "SELECT a FROM t GROUP BY ALL",
+        "SELECT a FROM t GROUP BY a WITH ROLLUP WITH TOTALS",
+        "SELECT a FROM t GROUP BY GROUPING SETS ((a), (b))",
+        "SELECT a FROM t LIMIT 1 OFFSET 2 BY a LIMIT 5, 10",
+        "SELECT a FROM t QUALIFY row_number() OVER (ORDER BY a) = 1",
+        "SELECT DISTINCT ON (a) b FROM t",
+        "SELECT TOP 5 a FROM t",
+        "SELECT a FROM t ASOF LEFT JOIN u ON a = b AND c > d",
+        "SELECT a FROM t LEFT ANTI JOIN u USING (a, b)",
+        "SELECT a FROM t PASTE JOIN u",
+        "SELECT a FROM t LEFT ARRAY JOIN b AS c, d",
+        "SELECT a FROM t, u CROSS JOIN v",
+        "SELECT a FROM t INTO OUTFILE 'x' TRUNCATE COMPRESSION 'gzip' FORMAT CSV",
+        "SELECT * FROM (SELECT 1) AS x FINAL",
+        "SELECT * FROM numbers(5) AS n",
+        "SELECT 1 INTERSECT SELECT 2 EXCEPT DISTINCT SELECT 3",
+        "SELECT 1 UNION DISTINCT SELECT 2",
+        "WITH a AS (SELECT 1) SELECT 1",
+        "WITH RECURSIVE a AS (SELECT 1) SELECT 1",
+        "WITH (SELECT 1) AS x, 2 AS y SELECT x",
+        "SELECT CASE WHEN a THEN 1 ELSE 2 END, CAST(a, 'Int8'), CAST(a AS Int8), extract(day FROM a), substring(a FROM 1 FOR 2), trim(BOTH 'x' FROM a), position('x' IN a), dateAdd(day, 1, a), date_diff(day, a, b), NULL, inf, nan FROM t",
+        "SELECT sum(a) FILTER (WHERE b) OVER (PARTITION BY c ROWS BETWEEN 1 PRECEDING AND CURRENT ROW), f(a) RESPECT NULLS, sumIf(DISTINCT a, b) FROM t WINDOW w AS (ORDER BY a)",
+        "INSERT INTO t (* EXCEPT (a)) VALUES (1)",
+        "INSERT INTO FUNCTION file('x', 'CSV') SELECT 1",
+        "INSERT INTO FUNCTION file('x') PARTITION BY a SELECT 1",
+        "INSERT INTO t FROM INFILE 'x' COMPRESSION 'gzip' FORMAT CSV",
+        "INSERT INTO t SETTINGS async_insert = 1 VALUES (1, 'x')",
+        "INSERT INTO TABLE t SELECT 1",
+        "INSERT INTO t (a) WITH x AS (SELECT 1) SELECT * FROM x",
+        "DELETE FROM t ON CLUSTER c IN PARTITION 'x' WHERE a = 1",
+        "UPDATE t SET a = 1 WHERE b",
+        "SELECT [1, 2, 3][1], (1, 2).1, x -> x, (x, y) -> x + y, DATE '2020-01-01', x::Int8, t.1.2 FROM t",
+        "SELECT {a:Int8}, {b: Array(String)}, * EXCEPT (a), * REPLACE (1 AS a), COLUMNS('x') APPLY(sum), t.* EXCEPT a FROM {d:Identifier}.t",
+        "SELECT a FROM t FINAL SAMPLE 1 / 10 OFFSET 1 / 2 ARRAY JOIN b AS c PREWHERE d WHERE e GROUP BY a WITH TOTALS LIMIT 1 BY a LIMIT 2 SETTINGS max_threads = 1 FORMAT JSON",
+        "SELECT a FROM t ANY LEFT JOIN u USING (a) GLOBAL INNER JOIN v ON t.a = v.a",
+        "SELECT a FROM t ASOF JOIN u ON t.a = u.a AND t.b >= u.b",
+        "SELECT a ? b : c, a GLOBAL IN (SELECT 1), a GLOBAL NOT IN (1, 2), a[-1], a.b[1], 1e5, 0x1F, inf, NULL::Nullable(Int8) FROM t",
+        "SELECT 1 INTO OUTFILE 'f' APPEND AND STDOUT COMPRESSION 'gzip' LEVEL 3 FORMAT CSV",
+        "WITH 1 AS a, (SELECT 2) AS b, c AS (SELECT 3) SELECT a, b, * FROM c",
+        "EXPLAIN SELECT 1",
+        "INSERT INTO t (a, b) SETTINGS async_insert = 1 VALUES (1, 2), (3, 4)",
+        "INSERT INTO t (* EXCEPT (a)) SELECT 1",
+        "INSERT INTO FUNCTION file('x', 'CSV', 'a Int8') SELECT 1",
+        "INSERT INTO t FORMAT JSONEachRow {\"a\": 1}",
+        "DELETE FROM t ON CLUSTER c IN PARTITION '1' WHERE a = 1",
+        "SELECT quantile(0.5)(a), count() FILTER (WHERE a > 1), sumIf(a, b) OVER w FROM t WINDOW w AS (PARTITION BY c)",
+        "INSERT INTO t VALUES ({'a': 1, 'b': [{}]}, 2)",
+        "SELECT 1 SETTINGS x = {'a': 'b'}",
+        "SELECT * FROM (EXPLAIN SYNTAX SELECT 1)",
+        "SELECT a FROM t LIMIT 1, 2 UNION ALL SELECT 1 LIMIT 3",
+        "SELECT a FROM t ORDER BY a OFFSET 1 ROW FETCH FIRST 2 ROWS ONLY",
+    });
+    try expectInvalid(&.{.clickhouse}, &.{
+        .{ "SELECT {^'a': 1}", "a name, as in {name:Type}" },
+        .{ "SELECT {a:Int8^", "a closing parenthesis" },
+        .{ "SELECT [1, 2^", ", or ]" },
+        .{ "SELECT [1, ^]", "a value" },
+        .{ "SELECT a ? b ^FROM t", ":" },
+        .{ "SELECT a FROM t ^ARRAY b", "the end of the statement" },
+        .{ "SELECT a FROM t SAMPLE ^WHERE a", "a value" },
+        .{ "SELECT a FROM t LIMIT 1 BY^", "a value" },
+        .{ "SELECT a FROM t GROUP BY a ^WITH TOTAL", "the end of the statement" },
+        .{ "SELECT a FROM t ORDER BY a WITH FILL FROM^", "a value" },
+        .{ "SELECT a FROM t SETTINGS a ^1", "=" },
+        .{ "SELECT a FROM t FORMAT^", "a format" },
+        .{ "SELECT 1 INTO ^FILE 'f'", "OUTFILE" },
+        .{ "SELECT 1 INTO OUTFILE ^f", "a string" },
+        .{ "SELECT 1 INTO OUTFILE 'f' AND ^APPEND", "STDOUT" },
+        .{ "SELECT * EXCEPT ^FROM t", "a column name" },
+        .{ "SELECT * REPLACE (1 ^a) FROM t", ")" },
+        .{ "SELECT a ^GLOBAL = 1 FROM t", "the end of the statement" },
+        .{ "DELETE FROM t ON ^CLUSTR c WHERE 1", "CLUSTER" },
+    });
+}
+
+test "strings over several lines" {
+    try expectValid(&.{.postgres}, &.{"SELECT 'a'\n  'b' FROM t"});
+    try expectInvalid(&.{.postgres}, &.{.{ "SELECT 'a' ^'b' FROM t", "the end of the statement" }});
+    try expectValid(&.{.mysql}, &.{"SELECT 'a' 'b' FROM t"});
+}
+
 test "holes stand for what is not known" {
     const sql = [_][]const u8{
         "SELECT \x01 FROM \x01 WHERE a = 1 \x01 ORDER BY \x01 \x01",
@@ -2863,6 +3581,33 @@ test "holes stand for what is not known" {
     try expectInvalid(every, &.{
         .{ "SELECT \x01 FROM \x01 WHERE^", "a value" },
         .{ "SELECT \x01 FROM^", "a table name" },
+    });
+    try expectValid(&.{.postgres}, &.{
+        "SELECT a FROM t FETCH FIRST \x01 ROWS ONLY",
+        "UPDATE t SET (a, b) = (\x01, 1), \x01 = \x01 RETURNING \x01",
+    });
+    try expectValid(&.{.mysql}, &.{
+        "SELECT a INTO \x01 FROM t; SELECT a INTO OUTFILE \x01 FROM t",
+        "SELECT a FROM t LIMIT \x01 ROWS EXAMINED \x01",
+    });
+    try expectValid(&.{.clickhouse}, &.{
+        "SELECT {\x01}, [\x01, 1], * EXCEPT (\x01) FROM t SETTINGS \x01 = \x01",
+    });
+    try expectValid(&.{.postgres}, &.{
+        "SELECT a FROM t FETCH FIRST \x01 ROWS ONLY",
+        "UPDATE t SET (a, b) = (\x01, 1), \x01 = \x01 RETURNING \x01",
+    });
+    try expectValid(&.{.mysql}, &.{
+        "SELECT a INTO \x01 FROM t; SELECT a INTO OUTFILE \x01 FROM t",
+        "SELECT a FROM t LIMIT \x01 ROWS EXAMINED \x01",
+        "INSERT INTO t \x01; INSERT INTO t (a) \x01; WITH a AS (\x01) SELECT 1; SELECT * FROM (\x01) x; EXPLAIN \x01; SELECT 1 UNION \x01",
+    });
+    try expectValid(&.{.clickhouse}, &.{
+        "SELECT {\x01}, [\x01, 1], * EXCEPT (\x01) FROM t SETTINGS \x01 = \x01",
+        "INSERT INTO t \x01; INSERT INTO t (a) \x01; WITH a AS (\x01) SELECT 1; SELECT * FROM (\x01) x; EXPLAIN \x01; SELECT 1 UNION ALL \x01",
+    });
+    try expectValid(&.{.sqlite}, &.{
+        "INSERT INTO t \x01; INSERT INTO t (a) \x01; WITH a AS (\x01) SELECT 1; SELECT * FROM (\x01) x; EXPLAIN \x01; SELECT 1 UNION \x01",
     });
 }
 
